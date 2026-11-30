@@ -9,8 +9,8 @@ use skillfile_core::models::{
 };
 use skillfile_core::parser::{infer_name, parse_manifest, parse_owner_repo_ref, MANIFEST_NAME};
 use skillfile_deploy::install::{
-    capture_install_snapshot, install_entry_with_outcome, InstallOutcome, InstallSkipReason,
-    InstallSnapshot,
+    capture_install_snapshot, ensure_unique_flat_install_destinations, install_entry_with_outcome,
+    InstallOutcome, InstallSkipReason, InstallSnapshot,
 };
 use skillfile_sources::strategy::format_parts;
 use skillfile_sources::sync::{sync_entry, vendor_dir_for, SyncContext};
@@ -47,11 +47,56 @@ struct InstallSnapshotCapture<'a> {
     repo_root: &'a Path,
 }
 
+#[cfg(unix)]
+fn cache_identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = std::fs::metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn cache_identity(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path)
+}
+
+fn unclaimed_cache_dir(
+    entry: &Entry,
+    manifest: &Manifest,
+    repo_root: &Path,
+) -> Result<Option<PathBuf>, SkillfileError> {
+    if entry.source.as_local().is_some() {
+        return Ok(None);
+    }
+    let cache_dir = vendor_dir_for(entry, repo_root);
+    let identity = match cache_identity(&cache_dir) {
+        Ok(identity) => identity,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Some(cache_dir)),
+        Err(error) => return Err(error.into()),
+    };
+    let other_entries = manifest.entries.iter().filter(|other| {
+        other.entity_type == entry.entity_type
+            && other.name != entry.name
+            && other.source.as_local().is_none()
+    });
+    for other in other_entries {
+        if cache_identity(&vendor_dir_for(other, repo_root)).is_ok_and(|owner| owner == identity) {
+            return Err(SkillfileError::Install(format!(
+                "cache directory for '{}' is already used by '{}'",
+                entry.name, other.name
+            )));
+        }
+    }
+    Ok(Some(cache_dir))
+}
+
 fn sync_and_install(
     entry: &Entry,
     ctx: &mut AddInstallCtx<'_, '_>,
 ) -> Result<InstallReport, SkillfileError> {
     let locked = read_lock(ctx.repo_root)?;
+    // Check ownership before sync can write or rollback can remove the cache.
+    ctx.rollback.cache_dir = unclaimed_cache_dir(entry, ctx.manifest, ctx.repo_root)?;
     let client = skillfile_sources::http::UreqClient::new();
     let mut sync_ctx = SyncContext {
         repo_root: ctx.repo_root.to_path_buf(),
@@ -62,6 +107,7 @@ fn sync_and_install(
     };
     sync_entry(&client, entry, &mut sync_ctx)?;
     write_lock(ctx.repo_root, &sync_ctx.locked)?;
+    ensure_unique_flat_install_destinations(ctx.manifest, ctx.repo_root, false)?;
     ctx.rollback
         .capture_install_snapshot(&InstallSnapshotCapture {
             entry,
@@ -376,7 +422,7 @@ struct RollbackState {
     original_manifest: String,
     lock_path: PathBuf,
     original_lock: Option<String>,
-    cache_dir: PathBuf,
+    cache_dir: Option<PathBuf>,
     install_snapshot: InstallSnapshot,
 }
 
@@ -414,11 +460,11 @@ impl RollbackState {
                 std::fs::write(&self.lock_path, text),
             ),
         }
-        if self.cache_dir.exists() {
+        if let Some(cache_dir) = self.cache_dir.as_ref().filter(|dir| dir.exists()) {
             record_io_result(
                 &mut errors,
                 "remove cache dir",
-                std::fs::remove_dir_all(&self.cache_dir),
+                std::fs::remove_dir_all(cache_dir),
             );
         }
 
@@ -509,7 +555,7 @@ pub fn cmd_add(entry: &Entry, repo_root: &Path) -> Result<(), SkillfileError> {
             .then(|| std::fs::read_to_string(&lock_path))
             .transpose()?,
         lock_path,
-        cache_dir: vendor_dir_for(entry, repo_root),
+        cache_dir: None,
         install_snapshot: InstallSnapshot::default(),
     };
     let sync_result = {
@@ -749,6 +795,36 @@ mod tests {
         std::fs::write(dir.join(MANIFEST_NAME), content).unwrap();
     }
 
+    fn write_local_agent(root: &Path, entry: &str, filename: &str) {
+        let source = root.join("agents").join(entry).join(filename);
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(source, format!("# {entry}\n")).unwrap();
+    }
+
+    fn target_aliases_case_names(target: &Path) -> bool {
+        let upper = target.join("Probe.md");
+        let lower = target.join("probe.md");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&upper)
+            .unwrap();
+        let aliases = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lower)
+        {
+            Ok(_) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => true,
+            Err(error) => panic!("cannot probe target filename behavior: {error}"),
+        };
+        std::fs::remove_file(upper).unwrap();
+        if !aliases {
+            std::fs::remove_file(lower).unwrap();
+        }
+        aliases
+    }
+
     #[test]
     fn interactive_stdio_requires_both_streams() {
         assert!(has_interactive_stdio(true, true));
@@ -891,6 +967,130 @@ mod tests {
         let entry = entry_from_local("skill", "skills/foo.md", None);
         // Should succeed without install targets
         cmd_add(&entry, dir.path()).unwrap();
+    }
+
+    #[test]
+    fn add_rolls_back_when_agent_destination_collides_with_existing_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = "install claude-code local\nlocal agent backend agents/backend\n";
+        write_manifest(dir.path(), manifest);
+        write_local_agent(dir.path(), "backend", "agent.md");
+        write_local_agent(dir.path(), "frontend", "agent.md");
+        let installed = dir.path().join(".claude/agents/agent.md");
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::write(&installed, "# Existing\n").unwrap();
+        let cached = dir.path().join(".skillfile/cache/agents/frontend/agent.md");
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        std::fs::write(&cached, "# Previously cached\n").unwrap();
+        let entry = entry_from_local("agent", "agents/frontend", Some("frontend"));
+
+        let error = cmd_add(&entry, dir.path()).unwrap_err().to_string();
+
+        assert!(error.contains("backend:agent.md"), "{error}");
+        assert!(error.contains("frontend:agent.md"), "{error}");
+        assert_failed_add_state(dir.path(), manifest);
+        assert_eq!(std::fs::read_to_string(installed).unwrap(), "# Existing\n");
+        assert_eq!(
+            std::fs::read_to_string(cached).unwrap(),
+            "# Previously cached\n"
+        );
+    }
+
+    #[test]
+    fn add_remote_rejects_a_cache_directory_owned_by_another_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cache = root.join(".skillfile/cache/agents/Team");
+        std::fs::create_dir_all(&cache).unwrap();
+        let alias = cache.with_file_name("team");
+        if !alias.exists() {
+            // Exercise a shared cache even on a case-sensitive filesystem.
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&cache, &alias).unwrap();
+            #[cfg(not(unix))]
+            return;
+        }
+        let cached_agent = cache.join("team.md");
+        std::fs::write(&cached_agent, "# Existing cached agent\n").unwrap();
+        std::fs::write(cache.join(".meta"), r#"{"sha":"abc123"}"#).unwrap();
+        let manifest = "install claude-code local\ngithub agent Team owner/repo agents/team\n";
+        write_manifest(root, manifest);
+        let lock_path = root.join("Skillfile.lock");
+        let lock = serde_json::json!({
+            "github/agent/Team": { "sha": "abc123", "raw_url": "https://example.invalid/team" },
+            "github/agent/team": { "sha": "abc123", "raw_url": "https://example.invalid/team.md" },
+        })
+        .to_string();
+        std::fs::write(&lock_path, &lock).unwrap();
+        let entry = entry_from_github(&GithubEntryArgs {
+            entity_type: "agent",
+            owner_repo: "owner/repo",
+            path: "agents/team.md",
+            ref_: None,
+            name: Some("team"),
+        });
+
+        let error = cmd_add(&entry, root).unwrap_err().to_string();
+
+        assert!(alias.exists());
+        assert_eq!(
+            std::fs::read_to_string(cached_agent).unwrap(),
+            "# Existing cached agent\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(MANIFEST_NAME)).unwrap(),
+            manifest
+        );
+        assert_eq!(std::fs::read_to_string(lock_path).unwrap(), lock);
+        assert!(
+            error.contains("cache directory for 'team' is already used by 'Team'"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn add_uses_target_case_rules_and_preserves_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join(".claude/agents");
+        std::fs::create_dir_all(&target).unwrap();
+        let aliases = target_aliases_case_names(&target);
+
+        let manifest = "install claude-code local\nlocal agent backend agents/backend\n";
+        write_manifest(root, manifest);
+        write_local_agent(root, "backend", "Agent.md");
+        write_local_agent(root, "frontend", "agent.md");
+        let installed = target.join("Agent.md");
+        std::fs::write(&installed, "# Existing\n").unwrap();
+        let entry = entry_from_local("agent", "agents/frontend", Some("frontend"));
+
+        let result = cmd_add(&entry, root);
+        let updated_manifest = std::fs::read_to_string(root.join(MANIFEST_NAME)).unwrap();
+        if aliases {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("backend:Agent.md"), "{error}");
+            assert!(error.contains("frontend:agent.md"), "{error}");
+            assert_failed_add_state(root, manifest);
+        } else {
+            result.unwrap();
+            assert!(updated_manifest.contains("local  agent  agents/backend\n"));
+            assert!(updated_manifest.contains("local  agent  agents/frontend\n"));
+            assert_eq!(
+                std::fs::read_to_string(target.join("agent.md")).unwrap(),
+                "# frontend\n"
+            );
+            assert_eq!(std::fs::read_dir(&target).unwrap().count(), 2);
+        }
+        assert!(!root.join(".skillfile/cache/agents/frontend").exists());
+        assert_eq!(std::fs::read_to_string(installed).unwrap(), "# Existing\n");
+    }
+
+    fn assert_failed_add_state(root: &Path, manifest: &str) {
+        assert_eq!(
+            std::fs::read_to_string(root.join(MANIFEST_NAME)).unwrap(),
+            manifest
+        );
+        assert!(!root.join("Skillfile.lock").exists());
     }
 
     // --- format_line direct tests ---
@@ -1083,7 +1283,7 @@ mod tests {
             original_manifest: original.to_string(),
             lock_path,
             original_lock: None,
-            cache_dir: cache_dir.clone(),
+            cache_dir: Some(cache_dir.clone()),
             install_snapshot: InstallSnapshot::default(),
         };
         rb.rollback("foo").unwrap();
@@ -1115,7 +1315,7 @@ mod tests {
             original_manifest: original_manifest.to_string(),
             lock_path,
             original_lock: Some(original_lock.to_string()),
-            cache_dir: cache_dir.clone(),
+            cache_dir: Some(cache_dir.clone()),
             install_snapshot: InstallSnapshot::default(),
         };
         rb.rollback("bar").unwrap();
@@ -1143,7 +1343,7 @@ mod tests {
             original_manifest: "local  skill  skills/baz.md\n".to_string(),
             lock_path: dir.path().join("Skillfile.lock"),
             original_lock: None,
-            cache_dir: dir.path().join(".skillfile/cache/skills/baz"),
+            cache_dir: None,
             install_snapshot: InstallSnapshot::default(),
         };
         let result = rb.rollback("baz");
