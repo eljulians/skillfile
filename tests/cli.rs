@@ -406,6 +406,66 @@ fn validate_duplicate_name_reported_once() {
 }
 
 #[test]
+fn validate_warns_when_no_target_supports_an_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("agents")).unwrap();
+    std::fs::write(dir.path().join("agents/a.md"), "# a\n").unwrap();
+    std::fs::write(
+        dir.path().join("Skillfile"),
+        "install  codex  local\n\
+         local  agent  a  agents/a.md\n",
+    )
+    .unwrap();
+
+    let output = sf(dir.path()).arg("validate").output().unwrap();
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    let stderr = std::str::from_utf8(&output.stderr).unwrap();
+
+    assert!(
+        output.status.success(),
+        "an undeployable entry is a warning, not an error: {stderr}"
+    );
+    assert_eq!(
+        stdout, "Skillfile OK — 1 entry, 1 install target\n",
+        "unexpected validate stdout"
+    );
+    assert_eq!(
+        stderr, "warning: agent 'a' will not be installed: no install target supports agents\n",
+        "validate should warn exactly once about the undeployable entry"
+    );
+}
+
+#[test]
+fn validate_prints_warnings_before_failing_on_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("agents")).unwrap();
+    std::fs::write(dir.path().join("agents/a.md"), "# a\n").unwrap();
+    std::fs::write(
+        dir.path().join("Skillfile"),
+        "install  codex  local\n\
+         install  bogus  global\n\
+         local  agent  a  agents/a.md\n",
+    )
+    .unwrap();
+
+    let output = sf(dir.path()).arg("validate").output().unwrap();
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    let stderr = std::str::from_utf8(&output.stderr).unwrap();
+
+    assert!(
+        !output.status.success(),
+        "unknown platform is still an error"
+    );
+    assert_eq!(stdout, "", "error path should not write to stdout");
+    assert_eq!(
+        stderr,
+        "warning: agent 'a' will not be installed: no install target supports agents\n\
+         error: unknown platform: 'bogus'\n",
+        "warnings should still be printed when validate fails"
+    );
+}
+
+#[test]
 fn install_prints_manifest_warning_once() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("skills")).unwrap();
@@ -428,6 +488,91 @@ fn install_prints_manifest_warning_once() {
             .count(),
         1,
         "manifest parse warning should only be printed once by install, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn install_warns_when_no_target_supports_an_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("agents")).unwrap();
+    std::fs::write(dir.path().join("agents/a.md"), "# a\n").unwrap();
+    std::fs::write(
+        dir.path().join("Skillfile"),
+        "install  codex  local\n\
+         local  agent  a  agents/a.md\n",
+    )
+    .unwrap();
+
+    let output = sf(dir.path()).arg("install").output().unwrap();
+    let stderr = std::str::from_utf8(&output.stderr).unwrap();
+
+    assert!(output.status.success(), "install should succeed: {stderr}");
+    assert_eq!(
+        stderr
+            .matches("warning: agent 'a' will not be installed: no install target supports agents")
+            .count(),
+        1,
+        "install should warn once that the agent was deployed nowhere, got:\n{stderr}"
+    );
+    assert!(
+        !dir.path().join(".codex").exists(),
+        "nothing should be deployed for a skills-only target"
+    );
+}
+
+#[test]
+fn install_quiet_keeps_undeployable_entry_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("agents")).unwrap();
+    std::fs::write(dir.path().join("agents/a.md"), "# a\n").unwrap();
+    std::fs::write(
+        dir.path().join("Skillfile"),
+        "install  codex  local\n\
+         local  agent  a  agents/a.md\n",
+    )
+    .unwrap();
+
+    let output = sf(dir.path())
+        .args(["--quiet", "install"])
+        .output()
+        .unwrap();
+    let stderr = std::str::from_utf8(&output.stderr).unwrap();
+
+    assert!(output.status.success(), "install should succeed: {stderr}");
+    assert!(
+        !stderr.contains("Installing for"),
+        "--quiet should hide progress output, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("warning: agent 'a' will not be installed"),
+        "--quiet must not hide the warning, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn install_does_not_warn_when_another_target_takes_the_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("agents")).unwrap();
+    std::fs::write(dir.path().join("agents/a.md"), "# a\n").unwrap();
+    std::fs::write(
+        dir.path().join("Skillfile"),
+        "install  codex  local\n\
+         install  claude-code  local\n\
+         local  agent  a  agents/a.md\n",
+    )
+    .unwrap();
+
+    let output = sf(dir.path()).arg("install").output().unwrap();
+    let stderr = std::str::from_utf8(&output.stderr).unwrap();
+
+    assert!(output.status.success(), "install should succeed: {stderr}");
+    assert!(
+        !stderr.contains("warning:"),
+        "an entry another target installs is not a warning, got:\n{stderr}"
+    );
+    assert!(
+        dir.path().join(".claude/agents/a.md").exists(),
+        "claude-code should still receive the agent"
     );
 }
 
@@ -1653,6 +1798,38 @@ fn info_shows_missing_secondary_target() {
 }
 
 #[test]
+fn status_and_info_skip_unknown_platform() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_multi_target_skill_fixture(root, "multi-skill");
+    std::fs::write(
+        root.join("Skillfile"),
+        "install  claude-code  local\n\
+         install  shiny-new-tool  local\n\
+         github  skill  multi-skill  owner/repo  skills/multi-skill.md  main\n",
+    )
+    .unwrap();
+
+    let info = sf(root).args(["info", "multi-skill"]).output().unwrap();
+    let info_stderr = std::str::from_utf8(&info.stderr).unwrap();
+    assert!(
+        info.status.success(),
+        "info must skip unknown platforms: {info_stderr}"
+    );
+    let info_stdout = normalize_separators(std::str::from_utf8(&info.stdout).unwrap());
+    assert!(info_stdout.contains(".claude/skills/multi-skill/SKILL.md"));
+    assert!(!info_stdout.contains("(not installed)"));
+
+    let status = sf(root).arg("status").output().unwrap();
+    assert!(status.status.success());
+    let status_stdout = std::str::from_utf8(&status.stdout).unwrap();
+    assert!(
+        !status_stdout.contains("[not installed]"),
+        "status must not report an installed entry as missing:\n{status_stdout}"
+    );
+}
+
+#[test]
 fn info_shows_lock_pin_and_cache_details() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1991,6 +2168,45 @@ fn upgrade_dry_run_exits_zero() {
         .args(["upgrade", "--dry-run"])
         .assert()
         .success();
+}
+
+/// A locked entry with no cache must not be fetched by `install --dry-run`.
+#[test]
+fn install_dry_run_with_lock_does_not_create_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Skillfile"),
+        "install  claude-code  local\n\
+         github  skill  my-skill  skillfile-test/does-not-exist  skills/my-skill.md\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("Skillfile.lock"),
+        r#"{
+  "github/skill/my-skill": {
+    "sha": "aabbccdd1122334455667788aabbccdd11223344",
+    "raw_url": "https://raw.githubusercontent.com/skillfile-test/does-not-exist/aabbccdd1122334455667788aabbccdd11223344/skills/my-skill.md"
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    let output = sf(dir.path())
+        .args(["install", "--dry-run"])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "install --dry-run failed: {stderr}"
+    );
+    assert!(
+        stderr.contains("would re-fetch (locked sha=aabbccdd1122) [dry-run]"),
+        "unexpected output: {stderr}"
+    );
+    assert!(!dir.path().join(".skillfile/cache").exists());
 }
 
 // ---------------------------------------------------------------------------

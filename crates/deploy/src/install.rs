@@ -188,7 +188,9 @@ fn installed_single_file_variants(
 ) -> Result<Vec<SingleInstalledVariant>, SkillfileError> {
     let mut variants = Vec::new();
     for target in &manifest.install_targets {
-        let resolved = ResolvedInstallTarget::from_target(target)?;
+        let Ok(resolved) = ResolvedInstallTarget::from_target(target) else {
+            continue;
+        };
         if !resolved.supports(entry.entity_type) {
             continue;
         }
@@ -341,10 +343,12 @@ fn installed_dir_variants(
     entry: &Entry,
     manifest: &Manifest,
     repo_root: &Path,
-) -> Result<Vec<DirInstalledVariant>, SkillfileError> {
+) -> Vec<DirInstalledVariant> {
     let mut variants = Vec::new();
     for target in &manifest.install_targets {
-        let resolved = ResolvedInstallTarget::from_target(target)?;
+        let Ok(resolved) = ResolvedInstallTarget::from_target(target) else {
+            continue;
+        };
         if !resolved.supports(entry.entity_type) {
             continue;
         }
@@ -357,7 +361,7 @@ fn installed_dir_variants(
             files,
         });
     }
-    Ok(variants)
+    variants
 }
 
 fn modified_dir_content(
@@ -454,7 +458,7 @@ fn auto_pin_dir_entry(
     if !vdir.is_dir() {
         return Ok(());
     }
-    let installed = installed_dir_variants(entry, manifest, repo_root)?;
+    let installed = installed_dir_variants(entry, manifest, repo_root);
     if installed.is_empty() {
         return Ok(());
     }
@@ -1576,6 +1580,37 @@ fn append_rollback_detail(error: SkillfileError, patch_message: &str) -> Skillfi
     }
 }
 
+/// Entries whose entity type none of the resolvable install targets supports,
+/// so deploying the manifest leaves them installed nowhere. Empty when no
+/// target resolves at all: unknown platforms get their own warning.
+pub fn undeployable_entries(manifest: &Manifest) -> Vec<&Entry> {
+    let resolved: Vec<ResolvedInstallTarget<'_>> = manifest
+        .install_targets
+        .iter()
+        .filter_map(|target| ResolvedInstallTarget::from_target(target).ok())
+        .collect();
+    if resolved.is_empty() {
+        return Vec::new();
+    }
+    manifest
+        .entries
+        .iter()
+        .filter(|entry| {
+            !resolved
+                .iter()
+                .any(|target| target.supports(entry.entity_type))
+        })
+        .collect()
+}
+
+pub fn undeployable_entry_warning(entry: &Entry) -> String {
+    let entity_type = entry.entity_type;
+    format!(
+        "{entity_type} '{}' will not be installed: no install target supports {entity_type}s",
+        entry.name
+    )
+}
+
 fn install_entry_or_conflict(
     entry: &Entry,
     target: &InstallTarget,
@@ -1615,6 +1650,10 @@ fn deploy_all(manifest: &Manifest, ctx: &DeployCtx<'_>) -> Result<(), SkillfileE
         for entry in &manifest.entries {
             install_entry_or_conflict(entry, target, ctx)?;
         }
+    }
+
+    for entry in undeployable_entries(manifest) {
+        eprintln!("warning: {}", undeployable_entry_warning(entry));
     }
 
     Ok(())
@@ -2742,6 +2781,61 @@ mod tests {
     }
 
     #[test]
+    fn undeployable_entries_finds_agent_with_skills_only_targets() {
+        let manifest = Manifest {
+            entries: vec![make_agent_entry("a"), make_local_entry("s", "skills/s.md")],
+            install_targets: vec![
+                make_target("codex", Scope::Local),
+                InstallTarget::Path {
+                    tool_name: "custom".into(),
+                    entity_type: EntityType::Skill,
+                    path: "out/skills".into(),
+                },
+            ],
+        };
+        let names: Vec<&str> = undeployable_entries(&manifest)
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["a"]);
+    }
+
+    #[test]
+    fn undeployable_entries_is_empty_when_any_target_supports_the_entry() {
+        let manifest = Manifest {
+            entries: vec![make_agent_entry("a")],
+            install_targets: vec![
+                make_target("codex", Scope::Local),
+                make_target("claude-code", Scope::Local),
+            ],
+        };
+        assert_eq!(undeployable_entries(&manifest), Vec::<&Entry>::new());
+    }
+
+    #[test]
+    fn undeployable_entries_is_empty_without_resolvable_targets() {
+        let none = Manifest {
+            entries: vec![make_agent_entry("a")],
+            install_targets: Vec::new(),
+        };
+        assert_eq!(undeployable_entries(&none), Vec::<&Entry>::new());
+
+        let unknown = Manifest {
+            entries: vec![make_agent_entry("a")],
+            install_targets: vec![make_target("unknown-platform", Scope::Local)],
+        };
+        assert_eq!(undeployable_entries(&unknown), Vec::<&Entry>::new());
+    }
+
+    #[test]
+    fn undeployable_entry_warning_names_the_entity_type() {
+        assert_eq!(
+            undeployable_entry_warning(&make_agent_entry("a")),
+            "agent 'a' will not be installed: no install target supports agents"
+        );
+    }
+
+    #[test]
     fn install_github_agent_gemini_cli() {
         let dir = tempfile::tempdir().unwrap();
         let vdir = dir.path().join(".skillfile/cache/agents/my-agent");
@@ -3261,6 +3355,38 @@ mod tests {
     }
 
     #[test]
+    fn auto_pin_entry_skips_unknown_adapter() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "my-skill";
+
+        setup_github_skill_repo(dir.path(), name, "# My Skill\n\nOriginal content.\n");
+
+        let installed_dir = dir.path().join(format!(".claude/skills/{name}"));
+        std::fs::create_dir_all(&installed_dir).unwrap();
+        std::fs::write(
+            installed_dir.join("SKILL.md"),
+            "# My Skill\n\nUser-modified content.\n",
+        )
+        .unwrap();
+
+        let entry = make_skill_entry(name);
+        let manifest = Manifest {
+            entries: vec![entry.clone()],
+            install_targets: vec![
+                make_target("unknown-platform", Scope::Local),
+                make_target("claude-code", Scope::Local),
+            ],
+        };
+
+        auto_pin_entry(&entry, &manifest, dir.path()).unwrap();
+
+        assert!(
+            patch_fixture_path(dir.path(), &entry).exists(),
+            "edits on known targets must still be pinned when an unknown platform is listed"
+        );
+    }
+
+    #[test]
     fn auto_pin_entry_errors_on_divergent_multi_target_edits() {
         let dir = tempfile::tempdir().unwrap();
         let name = "my-skill";
@@ -3557,6 +3683,47 @@ mod tests {
             std::fs::read_to_string(first_inst_dir.join("SKILL.md")).unwrap(),
             "# Lang Pro\n\nModified.\n",
             "auto-pin must preserve dir-entry edits from a modified secondary target"
+        );
+    }
+
+    #[test]
+    fn auto_pin_dir_entry_skips_unknown_adapter() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "lang-pro";
+
+        let mut locked: BTreeMap<String, LockEntry> = BTreeMap::new();
+        locked.insert(
+            format!("github/skill/{name}"),
+            LockEntry {
+                sha: "deadbeefdeadbeefdeadbeef".into(),
+                raw_url: format!("https://example.com/{name}"),
+            },
+        );
+        write_lock_fixture(dir.path(), &locked);
+
+        let vdir = dir.path().join(format!(".skillfile/cache/skills/{name}"));
+        std::fs::create_dir_all(&vdir).unwrap();
+        std::fs::write(vdir.join("SKILL.md"), "# Lang Pro\n\nOriginal.\n").unwrap();
+        std::fs::write(vdir.join(".meta"), r#"{"sha":"cached"}"#).unwrap();
+
+        let installed_dir = dir.path().join(format!(".claude/skills/{name}"));
+        std::fs::create_dir_all(&installed_dir).unwrap();
+        std::fs::write(installed_dir.join("SKILL.md"), "# Lang Pro\n\nModified.\n").unwrap();
+
+        let entry = make_dir_skill_entry(name);
+        let manifest = Manifest {
+            entries: vec![entry.clone()],
+            install_targets: vec![
+                make_target("unknown-platform", Scope::Local),
+                make_target("claude-code", Scope::Local),
+            ],
+        };
+
+        auto_pin_entry(&entry, &manifest, dir.path()).unwrap();
+
+        assert!(
+            has_dir_patch_fixture(dir.path(), &entry),
+            "dir-entry edits must still be pinned when an unknown platform is listed"
         );
     }
 

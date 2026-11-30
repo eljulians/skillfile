@@ -85,14 +85,14 @@ Find community skills and agents from the CLI, then add a selection to your `Ski
 skillfile search "code review"
 ```
 
-In a terminal, search opens an interactive browser with a preview pane and an add flow for the selected skill or agent. It searches [agentskill.sh](https://agentskill.sh) and [skills.sh](https://skills.sh) by default; set `SKILLHUB_API_KEY` to include skillhub.club too.
+In a terminal, search opens an interactive browser with a preview pane and an add flow for the selected skill or agent. More results load as you scroll towards the end of the list (`PgUp`/`PgDn` jump a screen at a time). It searches [agentskill.sh](https://agentskill.sh) and [skills.sh](https://skills.sh) by default; set `SKILLHUB_API_KEY` to include skillhub.club too.
 
-Use `--min-score` to focus on higher-trust results, `--registry` to search one registry, or `--json` / `--no-interactive` for scripts and pipelines:
+Use `--min-score` to focus on higher-trust results, `--registry` to search one registry, or `--json` / `--no-interactive` for scripts and pipelines. Scripted output returns 20 results unless you pass `--limit` (up to 1000):
 
 ```bash
 skillfile search linting --min-score 80
 skillfile search docker --registry agentskill.sh --no-interactive
-skillfile search testing --json
+skillfile search testing --json --limit 200
 ```
 
 ## Update without losing local edits
@@ -167,6 +167,11 @@ skillfile add local skill skills/my-skill/SKILL.md
 skillfile add url agent https://example.com/agent.md --name my-agent
 ```
 
+Bulk GitHub adds continue processing every selected entry. Existing entry names
+are skipped. If another entry fails, the command exits nonzero and the summary
+reports failed entries separately from skips. Successfully added entries remain
+in the Skillfile.
+
 ## Auth
 
 GitHub:
@@ -240,7 +245,7 @@ filesystem aliases; `--dry-run` only checks identical names without writing to t
 
 Relative paths are resolved from the repository root. `~` and paths beginning with `~/` use your home directory. Custom targets can be mixed with built-in `install` targets; matching entries are installed to every configured target that supports their entity type.
 
-`skillfile validate` rejects duplicate destinations for the same entity type. Install and read operations also refuse to traverse user-controlled symlinked path components so a declared target cannot escape through a symlink.
+`skillfile validate` rejects duplicate destinations for the same entity type. Both `skillfile validate` and `skillfile install` warn when an entry's entity type is supported by none of the configured targets (for example an `agent` entry with only skills-only platforms), since it would be installed nowhere. Install and read operations also refuse to traverse user-controlled symlinked path components so a declared target cannot escape through a symlink.
 
 ## Notes
 

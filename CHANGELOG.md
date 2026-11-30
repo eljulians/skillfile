@@ -6,9 +6,42 @@ All notable changes to skillfile are documented here.
 
 ## Unreleased
 
+## v1.10.0 - 27-11-2026
+
+### Added
+
+- **Search loads more results as you scroll** - the `skillfile search` TUI is no longer capped at 20 results, and `PgUp`/`PgDn` move a screen at a time.
+
+### Changed
+
+- **`--limit` applies to scripted search output** - `--json` and `--no-interactive` still default to 20 results, but `--limit` (1-1000) now fetches as many pages as needed. In the TUI, `--limit` is an optional cap instead of a default of 20.
+- **Search JSON includes `has_more`** - `skillfile search --json` output adds a `has_more` field indicating that more results exist beyond `items`.
+- **Security audits are fetched for visible rows only** - the search TUI no longer starts an audit request for every skills.sh result at once.
+- **Dependency refresh** - bumped `toml` to 1.2.1, `similar` to 3.2.1, and `cliclack` to 0.5.6.
+
 ### Fixed
 
+- **agentskill.sh searches return more than 10 results** - search now uses agentskill.sh's paginated skills API instead of an endpoint that silently returned at most 10 results whatever the requested limit. Results also carry GitHub coordinates more often, so adding them needs fewer extra lookups.
+- **Bulk add failures return a nonzero exit status** - selected entries continue processing, duplicates remain skips, and the summary reports failures separately by @Boulea7
+- **Entries no install target can deploy are reported** - `skillfile install` and `skillfile validate` now warn when no configured install target supports an entry's entity type (such as an `agent` entry with only skills-only platforms), instead of reporting success while the entry is installed nowhere by @costajohnt
+- **Stalled network requests no longer hang commands** - HTTP requests now time out after 10 seconds connecting, 30 seconds waiting for a response, or 60 seconds receiving the response body, instead of blocking `install`, `add`, or `search` indefinitely by @luantaraschi
+- **An invalid `config.toml` is no longer overwritten** - saving a token or personal install targets now fails and leaves an unreadable or unparseable file untouched, instead of replacing it and dropping its existing settings by @SAY-5
+
+## v1.9.3 - 21-11-2026
+
+### Changed
+
+- **Dependency refresh** - bumped `clap` to 4.6.6.
+
+### Fixed
+
+- **`--dry-run` no longer downloads locked entries** - `install --dry-run` and `sync --dry-run` now report that a locked entry would be re-fetched instead of downloading it and rewriting `.skillfile/cache/` by @luantaraschi
+- **`skillfile status` checks GitLab upstreams** - locked GitLab entries are now compared against their upstream instead of always showing as `locked`, and `url` entries report `upstream n/a` since they have no upstream ref by @luantaraschi
+- **`skillfile add github ... --name` is honoured during discovery** - the custom name is now applied when discovery resolves to a single entry instead of being silently dropped, and a discovery that matches several entries is rejected with a clear message by @luantaraschi
 - **Invalid entry names and empty refs are caught while parsing** - entry names made only of dots (such as `.` or `..`) and GitHub repos written as `owner/repo@` with nothing after `@` are now skipped with a warning instead of causing confusing errors later by @Sarthak-Shreshtha01
+- **Unknown install platforms are skipped instead of failing** - `skillfile install --update`, `skillfile info`, and `skillfile status` now ignore install targets for platforms they do not recognize rather than aborting by @mayuriphad
+- **Missing GitLab directories now fail explicitly** - a 404 from the GitLab tree API is reported as an error instead of being treated as an empty directory by @SAY-5
+- **`rustls` updated for RUSTSEC-2026-0285** - bumped `rustls` to 0.23.46 and `rustls-webpki` to 0.103.17 by @Boulea7
 
 ## v1.9.2 - 31-08-2026
 
