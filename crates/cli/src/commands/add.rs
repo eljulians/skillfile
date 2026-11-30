@@ -377,7 +377,7 @@ struct RollbackState {
     original_manifest: String,
     lock_path: PathBuf,
     original_lock: Option<String>,
-    cache_dir: PathBuf,
+    cache_dir: Option<PathBuf>,
     install_snapshot: InstallSnapshot,
 }
 
@@ -415,11 +415,11 @@ impl RollbackState {
                 std::fs::write(&self.lock_path, text),
             ),
         }
-        if self.cache_dir.exists() {
+        if let Some(cache_dir) = self.cache_dir.as_ref().filter(|dir| dir.exists()) {
             record_io_result(
                 &mut errors,
                 "remove cache dir",
-                std::fs::remove_dir_all(&self.cache_dir),
+                std::fs::remove_dir_all(cache_dir),
             );
         }
 
@@ -510,7 +510,10 @@ pub fn cmd_add(entry: &Entry, repo_root: &Path) -> Result<(), SkillfileError> {
             .then(|| std::fs::read_to_string(&lock_path))
             .transpose()?,
         lock_path,
-        cache_dir: vendor_dir_for(entry, repo_root),
+        // A local entry never writes to the cache, which can already contain
+        // another entry whose name aliases this one on the filesystem.
+        cache_dir: (!matches!(&entry.source, SourceFields::Local { .. }))
+            .then(|| vendor_dir_for(entry, repo_root)),
         install_snapshot: InstallSnapshot::default(),
     };
     let sync_result = {
@@ -931,6 +934,9 @@ mod tests {
         let installed = dir.path().join(".claude/agents/agent.md");
         std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
         std::fs::write(&installed, "# Existing\n").unwrap();
+        let cached = dir.path().join(".skillfile/cache/agents/frontend/agent.md");
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        std::fs::write(&cached, "# Previously cached\n").unwrap();
         let entry = entry_from_local("agent", "agents/frontend", Some("frontend"));
 
         let error = cmd_add(&entry, dir.path()).unwrap_err().to_string();
@@ -939,6 +945,10 @@ mod tests {
         assert!(error.contains("frontend:agent.md"), "{error}");
         assert_failed_add_state(dir.path(), manifest);
         assert_eq!(std::fs::read_to_string(installed).unwrap(), "# Existing\n");
+        assert_eq!(
+            std::fs::read_to_string(cached).unwrap(),
+            "# Previously cached\n"
+        );
     }
 
     #[test]
@@ -967,6 +977,7 @@ mod tests {
             assert!(error.contains("backend:Agent.md"), "{error}");
             assert!(error.contains("frontend:agent.md"), "{error}");
             assert_failed_add_state(root, manifest);
+            assert!(!root.join(".skillfile/cache/agents/frontend").exists());
         } else {
             result.unwrap();
             assert!(updated_manifest.contains("local  agent  agents/backend\n"));
@@ -986,7 +997,6 @@ mod tests {
             manifest
         );
         assert!(!root.join("Skillfile.lock").exists());
-        assert!(!root.join(".skillfile/cache/agents/frontend").exists());
     }
 
     // --- format_line direct tests ---
@@ -1179,7 +1189,7 @@ mod tests {
             original_manifest: original.to_string(),
             lock_path,
             original_lock: None,
-            cache_dir: cache_dir.clone(),
+            cache_dir: Some(cache_dir.clone()),
             install_snapshot: InstallSnapshot::default(),
         };
         rb.rollback("foo").unwrap();
@@ -1211,7 +1221,7 @@ mod tests {
             original_manifest: original_manifest.to_string(),
             lock_path,
             original_lock: Some(original_lock.to_string()),
-            cache_dir: cache_dir.clone(),
+            cache_dir: Some(cache_dir.clone()),
             install_snapshot: InstallSnapshot::default(),
         };
         rb.rollback("bar").unwrap();
@@ -1239,7 +1249,7 @@ mod tests {
             original_manifest: "local  skill  skills/baz.md\n".to_string(),
             lock_path: dir.path().join("Skillfile.lock"),
             original_lock: None,
-            cache_dir: dir.path().join(".skillfile/cache/skills/baz"),
+            cache_dir: None,
             install_snapshot: InstallSnapshot::default(),
         };
         let result = rb.rollback("baz");
