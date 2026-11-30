@@ -1002,7 +1002,12 @@ mod tests {
         let root = dir.path();
         let cache = root.join(".skillfile/cache/agents/Team");
         std::fs::create_dir_all(&cache).unwrap();
-        if !cache.with_file_name("team").exists() {
+        let alias = cache.with_file_name("team");
+        if !alias.exists() {
+            // Exercise a shared cache even on a case-sensitive filesystem.
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&cache, &alias).unwrap();
+            #[cfg(not(unix))]
             return;
         }
         let cached_agent = cache.join("team.md");
@@ -1027,6 +1032,7 @@ mod tests {
 
         let error = cmd_add(&entry, root).unwrap_err().to_string();
 
+        assert!(alias.exists());
         assert_eq!(
             std::fs::read_to_string(cached_agent).unwrap(),
             "# Existing cached agent\n"
