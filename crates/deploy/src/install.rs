@@ -746,10 +746,14 @@ struct ValidatedInstall {
     outcome: InstallOutcome,
 }
 
-fn flat_expected_paths(source: &Path, target_dir: &Path) -> HashMap<String, PathBuf> {
+fn flat_source_files(source: &Path) -> impl Iterator<Item = PathBuf> {
     walkdir(source)
         .into_iter()
         .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+}
+
+fn flat_expected_paths(source: &Path, target_dir: &Path) -> HashMap<String, PathBuf> {
+    flat_source_files(source)
         .filter_map(|path| {
             let name = path.file_name()?;
             let key = relative_file_key(source, &path)?;
@@ -1115,6 +1119,20 @@ struct FlatValidationCtx<'a> {
     dry_run: bool,
 }
 
+fn flat_directory_destinations(source: &Path, target_dir: &Path) -> Vec<(String, PathBuf)> {
+    // The normalized patch keys can collapse source paths before validation.
+    flat_source_files(source)
+        .filter_map(|path| {
+            let destination = target_dir.join(path.file_name()?);
+            let relative = path.strip_prefix(source).ok()?;
+            let label = relative
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            Some((label, destination))
+        })
+        .collect()
+}
+
 fn collect_flat_destinations(
     ctx: &FlatValidationCtx<'_>,
 ) -> Result<BTreeMap<PathBuf, Vec<String>>, SkillfileError> {
@@ -1139,7 +1157,7 @@ fn collect_flat_destinations(
         }
 
         let paths = if is_dir_entry(entry) || source.is_dir() {
-            flat_expected_paths(
+            flat_directory_destinations(
                 &source,
                 &resolved.target_dir(entry.entity_type, ctx.repo_root),
             )
@@ -1149,7 +1167,7 @@ fn collect_flat_destinations(
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            HashMap::from([(name, resolved.installed_path(entry, ctx.repo_root))])
+            vec![(name, resolved.installed_path(entry, ctx.repo_root))]
         };
         for (relative, destination) in paths {
             sources_by_destination

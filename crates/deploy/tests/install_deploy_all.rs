@@ -345,6 +345,29 @@ fn install_rejects_duplicate_flat_agent_names_before_writing_target() {
     assert!(!root.join(".claude/agents/agent.md").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn install_rejects_flat_collisions_from_paths_with_literal_backslashes() {
+    let dirs = Dirs::new();
+    let root = dirs.path();
+    std::fs::write(
+        root.join("Skillfile"),
+        "local agent team agents/team\ninstall claude-code local\n",
+    )
+    .unwrap();
+    for source in ["a/b/agent.md", r"a\b/agent.md"] {
+        let path = root.join("agents/team").join(source);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
+    }
+
+    let error = cmd_install(root, &default_opts()).unwrap_err().to_string();
+
+    assert!(error.contains("a/b/agent.md"), "{error}");
+    assert!(error.contains(r"a\\b/agent.md"), "{error}");
+    assert!(!root.join(".claude/agents").exists());
+}
+
 #[test]
 fn update_rejects_cross_entry_flat_collision_without_replacing_local_edit() {
     let dirs = Dirs::new();
