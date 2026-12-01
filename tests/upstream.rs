@@ -410,6 +410,35 @@ fn search_skills_sh() {
     }
 }
 
+/// GitHub topic golden path: results are `agent-skills` repos carrying a
+/// `source_repo` and no `source_path`.
+#[test]
+fn search_github_topic() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let output = sf_retry(
+        dir.path(),
+        &[
+            "search",
+            "code",
+            "--limit",
+            "3",
+            "--registry",
+            "github.com",
+            "--json",
+        ],
+    );
+
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    let items = parsed["items"].as_array().unwrap();
+    assert!(!items.is_empty(), "expected agent-skills repos");
+    for item in items {
+        assert_eq!(item["registry"].as_str().unwrap(), "github.com");
+        assert!(item["source_repo"].as_str().unwrap().contains('/'));
+        assert!(item.get("source_path").is_none());
+    }
+}
+
 /// agentskill.sh pagination: a limit above one page (100) must fetch page 2.
 /// Guards against regressing to `/api/agent/search`, which caps at 10 results.
 #[test]

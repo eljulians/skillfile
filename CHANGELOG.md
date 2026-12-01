@@ -6,6 +6,10 @@ All notable changes to skillfile are documented here.
 
 ## Unreleased
 
+### Added
+
+- **GitHub topic search** - `skillfile search <query> --registry github.com` searches GitHub repositories tagged with the `agent-skills` topic. It is opt-in and not part of the default search. Results are repositories, so adding one discovers the skill path inside the repo. The configured GitHub token is used when available by @costajohnt
+
 ## v1.10.0 - 27-11-2026
 
 ### Added
