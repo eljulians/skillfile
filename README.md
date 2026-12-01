@@ -85,7 +85,7 @@ Find community skills and agents from the CLI, then add a selection to your `Ski
 skillfile search "code review"
 ```
 
-In a terminal, search opens an interactive browser with a preview pane and an add flow for the selected skill or agent. More results load as you scroll towards the end of the list (`PgUp`/`PgDn` jump a screen at a time). It searches [agentskill.sh](https://agentskill.sh) and [skills.sh](https://skills.sh) by default; set `SKILLHUB_API_KEY` to include skillhub.club too.
+In a terminal, search opens an interactive browser with a preview pane and an add flow for the selected skill or agent. More results load as you scroll towards the end of the list (`PgUp`/`PgDn` jump a screen at a time). It searches [agentskill.sh](https://agentskill.sh) and [skills.sh](https://skills.sh) by default; set `SKILLHUB_API_KEY` to include skillhub.club too. `--registry github.com` searches GitHub repositories tagged with the [`agent-skills`](https://github.com/topics/agent-skills) topic; results are repositories, so the add flow finds the skill path inside the chosen repo. It uses your GitHub token when available, since unauthenticated search is heavily rate limited.
 
 Use `--min-score` to focus on higher-trust results, `--registry` to search one registry, or `--json` / `--no-interactive` for scripts and pipelines. Scripted output returns 20 results unless you pass `--limit` (up to 1000):
 

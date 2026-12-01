@@ -8,7 +8,7 @@ use skillfile_core::error::SkillfileError;
 
 /// Sequential mock client: returns responses in FIFO order.
 ///
-/// Each call to `get_bytes` pops the next response. An `Err` variant
+/// Each call to `get_bytes` or `get_json` pops the next response. An `Err` variant
 /// simulates a network failure. Every requested URL is recorded so tests can
 /// assert on query parameters such as `page=`.
 pub(crate) struct MockClient {
@@ -54,8 +54,11 @@ impl HttpClient for MockClient {
         pop(&self.responses)
     }
 
-    fn get_json(&self, _url: &str) -> Result<Option<String>, SkillfileError> {
-        unimplemented!("registry tests don't use get_json")
+    fn get_json(&self, url: &str) -> Result<Option<String>, SkillfileError> {
+        let bytes = self.get_bytes(url)?;
+        Ok(Some(
+            String::from_utf8(bytes).expect("MockClient: UTF-8 body"),
+        ))
     }
 
     fn post_json(&self, url: &str, _body: &str) -> Result<Vec<u8>, SkillfileError> {

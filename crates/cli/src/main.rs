@@ -334,7 +334,9 @@ Search community registries for skills and agents.
 
 By default, queries agentskill.sh (110K+ skills, public) and skills.sh.
 Use --registry to target a single registry. skillhub.club is included
-automatically when SKILLHUB_API_KEY is set.
+automatically when SKILLHUB_API_KEY is set. --registry github.com searches
+GitHub repositories tagged with the agent-skills topic (opt-in; uses your
+GitHub token when available, since unauthenticated search is rate limited).
 
 In interactive mode (the default when a terminal is attached), results
 are shown in a navigable TUI with a preview pane. More results load
@@ -357,6 +359,7 @@ Examples:
   skillfile search testing --json          Machine-readable output (20 results)
   skillfile search testing --json --limit 300
   skillfile search docker --registry agentskill.sh
+  skillfile search docker --registry github.com
   skillfile search docker --no-interactive Plain text, no TUI")]
     Search {
         /// Search query

@@ -1,10 +1,10 @@
 //! Registry client for searching community skills and agents.
 //!
-//! Queries multiple registries (agentskill.sh, skills.sh, skillhub.club) for
-//! published skills and agents. Each registry implements the [`Registry`] trait
-//! and serves results one page at a time. [`SearchSession`] pages through all
-//! of them incrementally; the `search_*` functions collect a fixed number of
-//! results into a [`SearchResponse`].
+//! Queries multiple registries (agentskill.sh, skills.sh, skillhub.club, and
+//! opt-in GitHub topic search) for published skills and agents. Each registry
+//! implements the [`Registry`] trait and serves results one page at a time.
+//! [`SearchSession`] pages through all of them incrementally; the `search_*`
+//! functions collect a fixed number of results into a [`SearchResponse`].
 //!
 //! # Example
 //!
@@ -18,6 +18,7 @@
 //! ```
 
 pub mod agentskill;
+mod github;
 mod scrape;
 mod session;
 mod skillhub;
@@ -33,6 +34,7 @@ use skillfile_core::error::SkillfileError;
 
 // Re-export registry implementations for `all_registries()` and `search_registry_with_client()`.
 use agentskill::AgentskillSh;
+use github::GithubTopic;
 use skillhub::SkillhubClub;
 use skillssh::SkillsSh;
 
@@ -58,6 +60,8 @@ pub enum RegistryId {
     SkillsSh,
     #[serde(rename = "skillhub.club")]
     SkillhubClub,
+    #[serde(rename = "github.com")]
+    GithubTopic,
 }
 
 impl RegistryId {
@@ -66,6 +70,7 @@ impl RegistryId {
             Self::AgentskillSh => "agentskill.sh",
             Self::SkillsSh => "skills.sh",
             Self::SkillhubClub => "skillhub.club",
+            Self::GithubTopic => "github.com",
         }
     }
 
@@ -90,6 +95,7 @@ impl std::str::FromStr for RegistryId {
             "agentskill.sh" => Ok(Self::AgentskillSh),
             "skills.sh" => Ok(Self::SkillsSh),
             "skillhub.club" => Ok(Self::SkillhubClub),
+            "github.com" => Ok(Self::GithubTopic),
             _ => Err(format!("unknown registry: {s}")),
         }
     }
@@ -181,6 +187,7 @@ pub(crate) trait Registry: Send + Sync {
 }
 
 /// Returns registries to query by default (public, no auth required).
+/// GitHub topic search is opt-in through `--registry github.com`.
 pub(crate) fn all_registries() -> Vec<Box<dyn Registry>> {
     let mut regs: Vec<Box<dyn Registry>> = vec![Box::new(AgentskillSh), Box::new(SkillsSh)];
     // skillhub.club requires an API key — only include when configured.
@@ -195,11 +202,12 @@ pub(crate) fn registry_for(id: RegistryId) -> Box<dyn Registry> {
         RegistryId::AgentskillSh => Box::new(AgentskillSh),
         RegistryId::SkillsSh => Box::new(SkillsSh),
         RegistryId::SkillhubClub => Box::new(SkillhubClub),
+        RegistryId::GithubTopic => Box::new(GithubTopic),
     }
 }
 
 /// Valid registry names for `--registry` flag validation.
-pub const REGISTRY_NAMES: &[&str] = &["agentskill.sh", "skills.sh", "skillhub.club"];
+pub const REGISTRY_NAMES: &[&str] = &["agentskill.sh", "skills.sh", "skillhub.club", "github.com"];
 
 /// Parse a `--registry` value.
 ///
@@ -532,13 +540,14 @@ mod tests {
         assert!(regs.len() >= 2);
         assert_eq!(regs[0].id(), RegistryId::AgentskillSh);
         assert_eq!(regs[1].id(), RegistryId::SkillsSh);
+        assert!(regs.iter().all(|r| r.id() != RegistryId::GithubTopic));
     }
 
     #[test]
     fn registry_names_covers_all_known() {
         assert_eq!(
             REGISTRY_NAMES,
-            &["agentskill.sh", "skills.sh", "skillhub.club"]
+            &["agentskill.sh", "skills.sh", "skillhub.club", "github.com"]
         );
     }
 
