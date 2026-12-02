@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 
 use console::style;
 use skillfile_core::error::SkillfileError;
@@ -10,10 +10,13 @@ use skillfile_core::patch::{
     apply_patch_pure, dir_patch_path, has_dir_patch, has_patch, patches_root, read_patch,
     relative_file_key, text_content_eq, walkdir,
 };
-use skillfile_deploy::paths::{installed_dir_file_sets, installed_paths};
+use skillfile_deploy::paths::installed_paths;
 use skillfile_sources::http::HttpClient;
 use skillfile_sources::strategy::{content_file, is_cached_dir_entry, meta_sha};
 use skillfile_sources::sync::vendor_dir_for;
+
+use crate::commands::installed_variants::directory_variants;
+use crate::commands::multi_target::{directory_cache_files, directory_file_changes};
 
 struct DirCheckCtx<'a> {
     entry: &'a Entry,
@@ -123,27 +126,19 @@ fn check_dir_files_modified(
     repo_root: &Path,
 ) -> Result<bool, ModificationCheckError> {
     let vdir = vendor_dir_for(entry, repo_root);
-    let installed_sets = installed_dir_file_sets(entry, manifest, repo_root)
-        .map_err(|_| ModificationCheckError::Other)?;
-    if installed_sets.iter().all(HashMap::is_empty) {
-        return Ok(false);
-    }
     if !vdir.is_dir() {
         return Ok(false);
     }
-    let cache_files: Vec<_> = walkdir(&vdir)
-        .into_iter()
-        .filter(|cache_file| cache_file.file_name().is_some_and(|n| n != ".meta"))
-        .collect();
-
-    for installed in &installed_sets {
-        if installed.is_empty() {
-            continue;
-        }
+    let variants = directory_variants(entry, manifest, repo_root);
+    let cache_files = directory_cache_files(&vdir);
+    if !directory_file_changes(&cache_files, &variants).is_empty() {
+        return Ok(true);
+    }
+    for variant in variants.iter().filter(|variant| variant.present) {
         let ctx = DirCheckCtx {
             entry,
             vdir: &vdir,
-            installed,
+            installed: &variant.files,
             repo_root,
         };
         if installed_set_modified(&cache_files, &ctx)? {
@@ -154,10 +149,10 @@ fn check_dir_files_modified(
 }
 
 fn installed_set_modified(
-    cache_files: &[std::path::PathBuf],
+    cache_files: &BTreeMap<String, PathBuf>,
     ctx: &DirCheckCtx<'_>,
 ) -> Result<bool, ModificationCheckError> {
-    for cache_file in cache_files {
+    for cache_file in cache_files.values() {
         if is_cache_file_modified(cache_file, ctx)? {
             return Ok(true);
         }
@@ -265,7 +260,7 @@ enum InstallState {
 fn install_state(entry: &Entry, manifest: &Manifest, repo_root: &Path) -> InstallState {
     let vdir = vendor_dir_for(entry, repo_root);
     if is_cached_dir_entry(entry, &vdir) {
-        dir_install_state(entry, manifest, repo_root).unwrap_or(InstallState::NotInstalled)
+        dir_install_state(entry, manifest, repo_root)
     } else {
         single_file_install_state(entry, manifest, repo_root).unwrap_or(InstallState::NotInstalled)
     }
@@ -283,16 +278,12 @@ fn single_file_install_state(
     ))
 }
 
-fn dir_install_state(
-    entry: &Entry,
-    manifest: &Manifest,
-    repo_root: &Path,
-) -> Result<InstallState, ()> {
-    let file_sets = installed_dir_file_sets(entry, manifest, repo_root).map_err(|_| ())?;
-    Ok(install_state_from_counts(
-        file_sets.len(),
-        file_sets.iter().filter(|files| !files.is_empty()).count(),
-    ))
+fn dir_install_state(entry: &Entry, manifest: &Manifest, repo_root: &Path) -> InstallState {
+    let variants = directory_variants(entry, manifest, repo_root);
+    install_state_from_counts(
+        variants.len(),
+        variants.iter().filter(|variant| variant.present).count(),
+    )
 }
 
 fn install_state_from_counts(total: usize, present: usize) -> InstallState {

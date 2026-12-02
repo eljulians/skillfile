@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use skillfile_core::error::SkillfileError;
-use skillfile_core::patch::text_content_eq;
+use skillfile_core::patch::{relative_file_key, text_content_eq, walkdir};
 
 use crate::commands::installed_variants::{DirVariant, SingleFileVariant};
 
@@ -45,6 +45,47 @@ pub(crate) fn format_single_file_diff(diff: &SingleFileDiff<'_>) -> String {
             ),
         )
         .to_string()
+}
+
+pub(crate) fn directory_cache_files(vdir: &Path) -> BTreeMap<String, PathBuf> {
+    walkdir(vdir)
+        .into_iter()
+        .filter(|file| file.file_name().is_some_and(|name| name != ".meta"))
+        .filter_map(|file| Some((relative_file_key(vdir, &file)?, file)))
+        .collect()
+}
+
+pub(crate) fn directory_file_changes(
+    cache_files: &BTreeMap<String, PathBuf>,
+    variants: &[DirVariant],
+) -> Vec<String> {
+    let mut changes = Vec::new();
+    if cache_files.is_empty() {
+        return changes;
+    }
+
+    for variant in variants.iter().filter(|variant| variant.present) {
+        let mut added: Vec<_> = variant
+            .files
+            .iter()
+            .filter(|(filename, path)| {
+                variant.mode.tracks_file(path) && !cache_files.contains_key(filename.as_str())
+            })
+            .map(|(filename, _)| filename)
+            .collect();
+        added.sort_unstable();
+        changes.extend(
+            added
+                .into_iter()
+                .map(|filename| format!("{} added {filename}", variant.label)),
+        );
+        let deleted = cache_files.iter().filter(|(filename, path)| {
+            variant.mode.tracks_file(path) && !variant.files.contains_key(filename.as_str())
+        });
+        changes
+            .extend(deleted.map(|(filename, _)| format!("{} deleted {filename}", variant.label)));
+    }
+    changes
 }
 
 pub(crate) fn modified_dir_content(

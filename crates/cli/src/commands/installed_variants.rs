@@ -1,8 +1,9 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use skillfile_core::error::SkillfileError;
 use skillfile_core::models::{Entry, Manifest};
+use skillfile_deploy::adapter::DirInstallMode;
 use skillfile_deploy::paths::is_safe_installed_path;
 use skillfile_deploy::target::ResolvedInstallTarget;
 
@@ -13,7 +14,9 @@ pub(crate) struct SingleFileVariant {
 
 pub(crate) struct DirVariant {
     pub(crate) label: String,
-    pub(crate) files: HashMap<String, std::path::PathBuf>,
+    pub(crate) files: HashMap<String, PathBuf>,
+    pub(crate) mode: DirInstallMode,
+    pub(crate) present: bool,
 }
 
 pub(crate) fn installed_single_file_variants(
@@ -45,7 +48,7 @@ pub(crate) fn installed_single_file_variants(
     Ok(variants)
 }
 
-pub(crate) fn installed_dir_variants(
+pub(crate) fn directory_variants(
     entry: &Entry,
     manifest: &Manifest,
     repo_root: &Path,
@@ -61,13 +64,22 @@ pub(crate) fn installed_dir_variants(
         }
 
         let files = resolved.installed_dir_files(entry, repo_root);
-        if files.is_empty() {
-            continue;
-        }
+        let mode = resolved
+            .dir_mode(entry.entity_type)
+            .unwrap_or(DirInstallMode::Nested);
+        let present = !files.is_empty()
+            || (mode == DirInstallMode::Nested && {
+                let path = resolved
+                    .target_dir(entry.entity_type, repo_root)
+                    .join(&entry.name);
+                is_safe_installed_path(&path) && path.is_dir()
+            });
 
         variants.push(DirVariant {
             label: target.to_string(),
             files,
+            mode,
+            present,
         });
     }
 

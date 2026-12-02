@@ -9,6 +9,108 @@
 /// that expect directory-based skill layouts.
 use skillfile_functional_tests::sf;
 
+fn cached_directory_fixture(root: &std::path::Path) {
+    std::fs::write(
+        root.join("Skillfile"),
+        "install claude-code local\ninstall-path second skill ./second\n\
+         github skill owner/repo skills/example\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Skillfile.lock"),
+        r#"{"github/skill/example":{"sha":"abc123abc123","raw_url":"https://api.github.com/repos/owner/repo/contents/skills/example?ref=abc123abc123"}}"#,
+    )
+    .unwrap();
+    let cache = root.join(".skillfile/cache/skills/example");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join(".meta"), r#"{"sha":"abc123abc123"}"#).unwrap();
+    std::fs::write(cache.join("SKILL.md"), "# Example\n").unwrap();
+    std::fs::write(cache.join("helper.md"), "# Helper\n").unwrap();
+    sf(root).arg("install").assert().success();
+    let status = sf(root).arg("status").assert().success();
+    let status = String::from_utf8_lossy(&status.get_output().stdout);
+    assert!(!status.contains("[modified]"), "{status}");
+}
+
+#[test]
+fn directory_file_set_changes_are_reported_and_refused_before_pinning() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    cached_directory_fixture(root);
+    let primary = root.join(".claude/skills/example");
+    let helper = primary.join("helper.md");
+    let added = root.join("second/example/notes.bin");
+
+    std::fs::remove_file(&helper).unwrap();
+    std::fs::write(&added, [0xff]).unwrap();
+    let status = sf(root).arg("status").assert().success();
+    assert!(String::from_utf8_lossy(&status.get_output().stdout).contains("[modified]"));
+    let diff = sf(root).args(["diff", "example"]).assert().success();
+    let diff = String::from_utf8_lossy(&diff.get_output().stdout);
+    assert!(
+        diff.contains("claude-code (local) deleted helper.md"),
+        "{diff}"
+    );
+    assert!(
+        diff.contains("second skill (./second) added notes.bin"),
+        "{diff}"
+    );
+    assert!(!diff.contains(".meta"), "{diff}");
+
+    std::fs::remove_file(added).unwrap();
+    std::fs::write(&helper, "# Modified helper\n").unwrap();
+    sf(root).args(["pin", "example"]).assert().success();
+    let patch = root.join(".skillfile/patches/skills/example/helper.md.patch");
+    let saved = std::fs::read(&patch).unwrap();
+    std::fs::remove_file(helper).unwrap();
+    std::fs::write(primary.join("SKILL.md"), "# Another edit\n").unwrap();
+    for args in [vec!["pin", "example"], vec!["pin", "example", "--dry-run"]] {
+        let refused = sf(root).args(args).assert().failure();
+        let error = String::from_utf8_lossy(&refused.get_output().stderr);
+        assert!(
+            error.contains("cannot pin added or deleted files"),
+            "{error}"
+        );
+        assert!(error.contains("deleted helper.md"), "{error}");
+    }
+    assert_eq!(std::fs::read(patch).unwrap(), saved);
+    assert!(!root
+        .join(".skillfile/patches/skills/example/SKILL.md.patch")
+        .exists());
+}
+
+#[test]
+fn empty_installed_directory_and_absent_target_are_distinguished() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    cached_directory_fixture(root);
+    let primary = root.join(".claude/skills/example");
+    let secondary = root.join("second/example");
+
+    for installed in [&primary, &secondary] {
+        for file in std::fs::read_dir(installed).unwrap() {
+            std::fs::remove_file(file.unwrap().path()).unwrap();
+        }
+    }
+    std::fs::remove_dir(secondary).unwrap();
+    let status = sf(root).arg("status").assert().success();
+    let status = String::from_utf8_lossy(&status.get_output().stdout);
+    assert!(status.contains("[modified]"), "{status}");
+    assert!(status.contains("[partial install]"), "{status}");
+
+    let diff = sf(root).args(["diff", "example"]).assert().success();
+    let diff = String::from_utf8_lossy(&diff.get_output().stdout);
+    assert!(
+        diff.contains("claude-code (local) deleted SKILL.md"),
+        "{diff}"
+    );
+    assert!(
+        diff.contains("claude-code (local) deleted helper.md"),
+        "{diff}"
+    );
+    assert!(!diff.contains("second"), "{diff}");
+}
+
 // ---------------------------------------------------------------------------
 // Test 1: Single-file local entry deploys as directory
 // ---------------------------------------------------------------------------

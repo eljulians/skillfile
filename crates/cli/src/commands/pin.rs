@@ -9,14 +9,14 @@ use skillfile_deploy::install::install_entry;
 use skillfile_sources::strategy::{content_file, is_cached_dir_entry};
 use skillfile_sources::sync::vendor_dir_for;
 
-use crate::commands::installed_variants::{installed_dir_variants, installed_single_file_variants};
+use crate::commands::installed_variants::{directory_variants, installed_single_file_variants};
 use crate::commands::multi_target::{
-    dir_content_eq, divergent_targets_message, modified_dir_variants, modified_single_file_variants,
+    dir_content_eq, directory_cache_files, directory_file_changes, divergent_targets_message,
+    modified_dir_variants, modified_single_file_variants,
 };
 use crate::patch::{
-    dir_patch_path, generate_patch, has_dir_patch, has_patch, relative_file_key,
-    remove_all_dir_patches, remove_dir_patch, remove_patch, text_content_eq, walkdir,
-    write_dir_patch, write_patch,
+    dir_patch_path, generate_patch, has_dir_patch, has_patch, remove_all_dir_patches,
+    remove_dir_patch, remove_patch, text_content_eq, write_dir_patch, write_patch,
 };
 
 struct PinCtx<'a> {
@@ -61,17 +61,6 @@ fn process_dir_file_text(
         )?;
     }
     Ok(Some(input.filename.to_string()))
-}
-
-fn load_cache_files(vdir: &Path) -> BTreeMap<String, std::path::PathBuf> {
-    walkdir(vdir)
-        .into_iter()
-        .filter(|cache_file| cache_file.file_name().is_some_and(|name| name != ".meta"))
-        .filter_map(|cache_file| {
-            let filename = relative_file_key(vdir, &cache_file)?;
-            Some((filename, cache_file))
-        })
-        .collect()
 }
 
 fn representative_dir_changes<'a>(
@@ -162,15 +151,23 @@ fn pin_dir_entry(entry: &Entry, repo_root: &Path, dry_run: bool) -> Result<Strin
     }
 
     let manifest = crate::config::parse_and_resolve(&repo_root.join(MANIFEST_NAME))?;
-    let installed = installed_dir_variants(entry, &manifest, repo_root);
-    if installed.is_empty() {
+    let installed = directory_variants(entry, &manifest, repo_root);
+    if installed.iter().all(|variant| !variant.present) {
         return Err(SkillfileError::Manifest(format!(
             "'{}' is not installed — run `skillfile install` first",
             entry.name
         )));
     }
 
-    let cache_files = load_cache_files(&vdir);
+    let cache_files = directory_cache_files(&vdir);
+    let file_changes = directory_file_changes(&cache_files, &installed);
+    if !file_changes.is_empty() {
+        return Err(SkillfileError::Manifest(format!(
+            "cannot pin added or deleted files for '{}'\n  {}",
+            entry.name,
+            file_changes.join("\n  ")
+        )));
+    }
     let modified = modified_dir_variants(&cache_files, &installed)?;
     if modified.is_empty() {
         return Ok(format!(

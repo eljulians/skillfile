@@ -11,12 +11,11 @@ use skillfile_core::progress;
 use skillfile_sources::strategy::{content_file, is_cached_dir_entry};
 use skillfile_sources::sync::vendor_dir_for;
 
-use crate::commands::installed_variants::{installed_dir_variants, installed_single_file_variants};
+use crate::commands::installed_variants::{directory_variants, installed_single_file_variants};
 use crate::commands::multi_target::{
-    format_single_file_diff, modified_dir_variants, modified_single_file_variants, SingleFileDiff,
+    directory_cache_files, directory_file_changes, format_single_file_diff, modified_dir_variants,
+    modified_single_file_variants, SingleFileDiff,
 };
-use crate::patch::{relative_file_key, walkdir};
-
 struct DirDiffCtx<'a> {
     entry_name: &'a str,
     sha: &'a str,
@@ -87,39 +86,34 @@ fn diff_local_dir(entry: &Entry, sha: &str, repo_root: &Path) -> Result<(), Skil
         )));
     }
 
-    let installed = installed_dir_variants(entry, &manifest, repo_root);
-    if installed.is_empty() {
+    let installed = directory_variants(entry, &manifest, repo_root);
+    if installed.iter().all(|variant| !variant.present) {
         return Err(SkillfileError::Manifest(format!(
             "'{}' is not installed — run `skillfile install` first",
             entry.name
         )));
     }
 
-    let cache_files: BTreeMap<String, std::path::PathBuf> = walkdir(&vdir)
-        .into_iter()
-        .filter(|cache_file| cache_file.file_name().is_some_and(|name| name != ".meta"))
-        .filter_map(|cache_file| {
-            let filename = relative_file_key(&vdir, &cache_file)?;
-            Some((filename, cache_file))
-        })
-        .collect();
-
+    let cache_files = directory_cache_files(&vdir);
+    let file_changes = directory_file_changes(&cache_files, &installed);
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
+    for change in &file_changes {
+        writeln!(out, "'{}' {change}", entry.name)?;
+    }
     let modified = modified_dir_variants(&cache_files, &installed)?;
 
-    if modified.is_empty() {
+    if modified.is_empty() && file_changes.is_empty() {
         println!("'{}' is clean — no local modifications", entry.name);
-    } else {
-        for (target_label, files) in modified {
-            let diff_ctx = DirDiffCtx {
-                entry_name: &entry.name,
-                sha: short_sha(sha),
-                target_label: &target_label,
-                cache_files: &cache_files,
-            };
-            write_dir_diff(&mut out, &diff_ctx, files)?;
-        }
+    }
+    for (target_label, files) in modified {
+        let diff_ctx = DirDiffCtx {
+            entry_name: &entry.name,
+            sha: short_sha(sha),
+            target_label: &target_label,
+            cache_files: &cache_files,
+        };
+        write_dir_diff(&mut out, &diff_ctx, files)?;
     }
 
     Ok(())

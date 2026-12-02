@@ -106,6 +106,8 @@ skillfile install --update
 
 Pinned changes are stored in `.skillfile/patches/`. If upstream changes conflict, use `skillfile diff` to review the conflict and `skillfile resolve` to choose the result.
 
+For installed directory entries, `skillfile status` flags file additions and deletions, and `skillfile diff` lists the paths and targets. Flat layouts can report deletions of the entry's expected Markdown files. `skillfile pin` reports added or deleted paths and stops before writing patches.
+
 ## What it manages
 
 Sources:
