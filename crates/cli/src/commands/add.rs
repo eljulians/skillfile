@@ -1,7 +1,7 @@
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
-use super::format::sorted_manifest_text;
+use super::format::format_manifest_text;
 use skillfile_core::error::SkillfileError;
 use skillfile_core::lock::{read_lock, write_lock};
 use skillfile_core::models::{
@@ -453,14 +453,15 @@ fn append_and_format_entry(entry: &Entry, manifest_path: &Path) -> Result<String
     let line = format_line(entry);
     let original = std::fs::read_to_string(manifest_path)?;
     let mut content = original.clone();
-    if !content.is_empty() && !content.ends_with('\n') {
+    if !content.is_empty() {
+        if !content.ends_with('\n') {
+            content.push('\n');
+        }
         content.push('\n');
     }
     content.push_str(&line);
     content.push('\n');
-    std::fs::write(manifest_path, &content)?;
-    let result = parse_manifest(manifest_path)?;
-    let formatted = sorted_manifest_text(&result.manifest, &content);
+    let (formatted, _) = format_manifest_text(&content);
     std::fs::write(manifest_path, &formatted)?;
     Ok(original)
 }

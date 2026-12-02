@@ -1,25 +1,48 @@
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use skillfile_core::error::SkillfileError;
-use skillfile_core::models::{EntityType, Entry, Manifest};
-use skillfile_core::parser::{parse_manifest, MANIFEST_NAME};
+use skillfile_core::models::{EntityType, Entry, InstallTarget, Manifest};
+use skillfile_core::parser::{
+    parse_manifest_text, strip_inline_comment, ManifestLineNumbers, ParseResult, MANIFEST_NAME,
+};
 use skillfile_sources::strategy::format_parts;
 
 const INSTALL_COMMENT: &str = "# install  <platform>  <scope>";
 const INSTALL_PATH_COMMENT: &str = "# install-path  <tool-name>  <entity-type>  <path>";
+const AGENT_COMMENTS: [&str; 2] = [
+    "# --- Agents ---",
+    "# github  agent  [name]  <owner/repo[@ref]>  <path-or-dir>  [ref]",
+];
+const SKILL_COMMENTS: [&str; 2] = [
+    "# --- Skills ---",
+    "# github  skill  [name]  <owner/repo[@ref]>  <path-or-dir>  [ref]",
+];
 
-fn section_headers(entity_type: &str) -> Vec<&'static str> {
+fn section_headers(entity_type: EntityType) -> &'static [&'static str; 2] {
     match entity_type {
-        "agent" => vec![
-            "# --- Agents ---",
-            "# github  agent  [name]  <owner/repo[@ref]>  <path-or-dir>  [ref]",
-        ],
-        "skill" => vec![
-            "# --- Skills ---",
-            "# github  skill  [name]  <owner/repo[@ref]>  <path-or-dir>  [ref]",
-        ],
-        _ => vec![],
+        EntityType::Agent => &AGENT_COMMENTS,
+        EntityType::Skill => &SKILL_COMMENTS,
     }
+}
+
+fn install_headers(manifest: &Manifest) -> Vec<&'static str> {
+    let mut headers = Vec::new();
+    if manifest
+        .install_targets
+        .iter()
+        .any(|target| matches!(target, InstallTarget::Platform { .. }))
+    {
+        headers.push(INSTALL_COMMENT);
+    }
+    if manifest
+        .install_targets
+        .iter()
+        .any(|target| matches!(target, InstallTarget::Path { .. }))
+    {
+        headers.push(INSTALL_PATH_COMMENT);
+    }
+    headers
 }
 
 pub fn format_line(entry: &Entry) -> String {
@@ -83,80 +106,180 @@ fn group_by_repo<'a>(entries: &'a [&'a Entry]) -> Vec<Vec<&'a Entry>> {
     groups
 }
 
-fn extract_entry_comments(raw_text: &str) -> std::collections::HashMap<String, Vec<String>> {
-    let mut attached = std::collections::HashMap::new();
-    let mut pending: Vec<String> = Vec::new();
+#[derive(Default)]
+struct ManifestComments<'a> {
+    attached: HashMap<String, VecDeque<LineComments<'a>>>,
+    other_lines: Vec<&'a str>,
+}
 
-    for line in raw_text.lines() {
-        let stripped = line.trim();
-        if stripped.starts_with('#') {
-            pending.push(line.trim_end().to_string());
-            continue;
+struct LineComments<'a> {
+    leading: Vec<&'a str>,
+    inline: &'a str,
+}
+
+impl ManifestComments<'_> {
+    fn push_line(&mut self, lines: &mut Vec<String>, mut line: String) {
+        let Some(note) = self.attached.get_mut(&line).and_then(VecDeque::pop_front) else {
+            lines.push(line);
+            return;
+        };
+        lines.extend(note.leading.into_iter().map(str::to_owned));
+        if !note.inline.is_empty() {
+            line.push_str("  ");
+            line.push_str(note.inline);
         }
-        if stripped.is_empty() || stripped.starts_with("install ") || stripped == "install" {
-            pending.clear();
-            continue;
-        }
-        if stripped.starts_with("install-path ") || stripped == "install-path" {
-            pending.clear();
-            continue;
-        }
-        if !pending.is_empty() {
-            attached.insert(stripped.to_string(), pending.clone());
-        }
-        pending.clear();
+        lines.push(line);
     }
+}
 
-    attached
+fn generated_install_comment_count(
+    source: &[&str],
+    manifest: &Manifest,
+    positions: &ManifestLineNumbers,
+) -> usize {
+    let Some(first_target) = positions.install_targets.first() else {
+        return 0;
+    };
+    let headers = install_headers(manifest);
+    source[..first_target - 1]
+        .strip_prefix(headers.as_slice())
+        .filter(|comments| {
+            comments
+                .iter()
+                .all(|line| line.trim_start().starts_with('#'))
+        })
+        .map_or(0, |_| headers.len())
+}
+
+fn generated_section_heading(source: &[&str], position: usize, kind: EntityType) -> Option<usize> {
+    // The generated heading and syntax hint have a blank line on each side.
+    // User comments may follow the second blank before the first entry.
+    let prefix = &source[..position - 1];
+    let end = prefix
+        .iter()
+        .rposition(|line| !line.trim_start().starts_with('#'))?
+        + 1;
+    let start = end.checked_sub(4)?;
+    let [heading, syntax] = *section_headers(kind);
+    (source[start..end] == ["", heading, syntax, ""]).then_some(start + 1)
+}
+
+fn generated_comment_positions(
+    source: &[&str],
+    manifest: &Manifest,
+    positions: &ManifestLineNumbers,
+) -> HashSet<usize> {
+    let mut generated =
+        (0..generated_install_comment_count(source, manifest, positions)).collect::<HashSet<_>>();
+    for &kind in EntityType::ALL {
+        let first_entry = manifest
+            .entries
+            .iter()
+            .zip(&positions.entries)
+            .find(|(entry, _)| entry.entity_type == kind);
+        if let Some(heading) =
+            first_entry.and_then(|(_, &position)| generated_section_heading(source, position, kind))
+        {
+            generated.extend(heading..heading + 2);
+        }
+    }
+    generated
+}
+
+fn collect_comments<'a>(
+    text: &'a str,
+    parsed: &Manifest,
+    positions: ManifestLineNumbers,
+) -> ManifestComments<'a> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let source: Vec<_> = text.lines().collect();
+    let generated = generated_comment_positions(&source, parsed, &positions);
+    let mut recognized: HashMap<_, _> = positions
+        .entries
+        .into_iter()
+        .zip(parsed.entries.iter().map(format_line))
+        .collect();
+    recognized.extend(
+        positions.install_targets.into_iter().zip(
+            parsed
+                .install_targets
+                .iter()
+                .map(InstallTarget::manifest_line),
+        ),
+    );
+    let mut comments = ManifestComments::default();
+    let mut pending = Vec::new();
+    for (index, line) in source.into_iter().enumerate() {
+        let trimmed = line.trim();
+        if generated.contains(&index) {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            pending.push(line);
+            continue;
+        }
+        if let Some(identity) = recognized.remove(&(index + 1)) {
+            let command = strip_inline_comment(line);
+            comments
+                .attached
+                .entry(identity)
+                .or_default()
+                .push_back(LineComments {
+                    leading: std::mem::take(&mut pending),
+                    inline: line[command.len()..].trim_start(),
+                });
+            continue;
+        }
+        // Preserve rejected statements and comments that have no statement to follow.
+        comments.other_lines.append(&mut pending);
+        if !trimmed.is_empty() {
+            comments.other_lines.push(line);
+        } else if comments
+            .other_lines
+            .last()
+            .is_some_and(|last| !last.is_empty())
+        {
+            comments.other_lines.push("");
+        }
+    }
+    comments.other_lines.append(&mut pending);
+    if comments.other_lines.last() == Some(&"") {
+        comments.other_lines.pop();
+    }
+    comments
 }
 
 fn push_repo_group(
     lines: &mut Vec<String>,
     repo_group: &[&Entry],
-    entry_comments: &std::collections::HashMap<String, Vec<String>>,
+    comments: &mut ManifestComments<'_>,
 ) {
     lines.push(String::new());
     for entry in repo_group {
-        let formatted = format_line(entry);
-        lines.extend(
-            entry_comments
-                .get(&formatted)
-                .into_iter()
-                .flatten()
-                .cloned(),
-        );
-        lines.push(formatted);
+        comments.push_line(lines, format_line(entry));
     }
 }
 
 pub fn sorted_manifest_text(manifest: &Manifest, raw_text: &str) -> String {
-    let entry_comments = if raw_text.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        extract_entry_comments(raw_text)
-    };
+    let (parsed, positions) = parse_manifest_text(raw_text);
+    render_manifest(
+        manifest,
+        collect_comments(raw_text, &parsed.manifest, positions),
+    )
+}
+
+pub(super) fn format_manifest_text(raw_text: &str) -> (String, ParseResult) {
+    let (parsed, positions) = parse_manifest_text(raw_text);
+    let comments = collect_comments(raw_text, &parsed.manifest, positions);
+    (render_manifest(&parsed.manifest, comments), parsed)
+}
+
+fn render_manifest(manifest: &Manifest, mut comments: ManifestComments<'_>) -> String {
     let mut lines: Vec<String> = Vec::new();
 
-    // Install targets section
-    if !manifest.install_targets.is_empty() {
-        if manifest.install_targets.iter().any(|target| {
-            matches!(
-                target,
-                skillfile_core::models::InstallTarget::Platform { .. }
-            )
-        }) {
-            lines.push(INSTALL_COMMENT.to_string());
-        }
-        if manifest
-            .install_targets
-            .iter()
-            .any(|target| matches!(target, skillfile_core::models::InstallTarget::Path { .. }))
-        {
-            lines.push(INSTALL_PATH_COMMENT.to_string());
-        }
-        for target in &manifest.install_targets {
-            lines.push(target.manifest_line());
-        }
+    lines.extend(install_headers(manifest).into_iter().map(str::to_owned));
+    for target in &manifest.install_targets {
+        comments.push_line(&mut lines, target.manifest_line());
     }
 
     let mut agents: Vec<&Entry> = manifest
@@ -173,17 +296,26 @@ pub fn sorted_manifest_text(manifest: &Manifest, raw_text: &str) -> String {
         .collect();
     skills.sort_by_key(|e| sort_key(e));
 
-    for (entity_type, group) in [("agent", agents), ("skill", skills)] {
+    for (entity_type, group) in [(EntityType::Agent, agents), (EntityType::Skill, skills)] {
         if group.is_empty() {
             continue;
         }
         lines.push(String::new());
-        for header in section_headers(entity_type) {
-            lines.push(header.to_string());
-        }
+        lines.extend(
+            section_headers(entity_type)
+                .iter()
+                .map(|&header| header.to_owned()),
+        );
         for repo_group in group_by_repo(&group) {
-            push_repo_group(&mut lines, &repo_group, &entry_comments);
+            push_repo_group(&mut lines, &repo_group, &mut comments);
         }
+    }
+
+    if !comments.other_lines.is_empty() {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.extend(comments.other_lines.into_iter().map(str::to_owned));
     }
 
     lines.join("\n") + "\n"
@@ -198,10 +330,11 @@ pub fn cmd_format(repo_root: &Path, dry_run: bool) -> Result<(), SkillfileError>
         )));
     }
 
-    let result = parse_manifest(&manifest_path)?;
-    let manifest = result.manifest;
     let raw_text = std::fs::read_to_string(&manifest_path)?;
-    let text = sorted_manifest_text(&manifest, &raw_text);
+    let (text, result) = format_manifest_text(&raw_text);
+    for warning in result.warnings {
+        eprintln!("{warning}");
+    }
 
     if dry_run {
         print!("{text}");
@@ -209,7 +342,7 @@ pub fn cmd_format(repo_root: &Path, dry_run: bool) -> Result<(), SkillfileError>
     }
 
     std::fs::write(&manifest_path, &text)?;
-    let n = manifest.entries.len();
+    let n = result.manifest.entries.len();
     let word = if n == 1 { "entry" } else { "entries" };
     println!("Formatted {n} {word}.");
 
@@ -220,6 +353,7 @@ pub fn cmd_format(repo_root: &Path, dry_run: bool) -> Result<(), SkillfileError>
 mod tests {
     use super::*;
     use skillfile_core::models::{InstallTarget, Scope, SourceFields};
+    use skillfile_core::parser::parse_manifest;
 
     fn write_manifest(dir: &Path, content: &str) {
         std::fs::write(dir.join(MANIFEST_NAME), content).unwrap();
@@ -368,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn section_comment_dropped() {
+    fn standalone_comment_is_preserved() {
         let manifest = Manifest {
             entries: vec![
                 gh(EntityType::Skill, "b/repo", "b.md"),
@@ -380,7 +514,24 @@ mod tests {
             &manifest,
             "# old section header\n\ngithub  skill  b/repo  b.md\ngithub  skill  a/repo  a.md\n",
         );
-        assert!(!text.contains("old section header"));
+        assert!(text.contains("old section header"));
+    }
+
+    #[test]
+    fn repeated_statements_keep_their_own_comments() {
+        let original = concat!(
+            "# install note\ninstall\tcodex\tlocal # target note\n",
+            "# first\nlocal skill nested/s.md # first inline\n",
+            "# second\nlocal  skill  s  nested/s.md # second inline\n",
+        );
+        let (text, parsed) = format_manifest_text(original);
+        assert!(text.contains("# install note\ninstall  codex  local  # target note"));
+        assert!(text.contains(concat!(
+            "# first\nlocal  skill  nested/s.md  # first inline\n",
+            "# second\nlocal  skill  nested/s.md  # second inline\n",
+        )));
+        assert_eq!(parsed.warnings.len(), 1);
+        assert_eq!(format_manifest_text(&text).0, text);
     }
 
     #[test]
