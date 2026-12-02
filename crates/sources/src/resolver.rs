@@ -24,7 +24,7 @@ fn encode_query_value(value: &str) -> String {
 
 /// Percent-encode a single path segment (RFC 3986 unreserved characters
 /// pass through, everything else becomes %XX).
-fn encode_path_segment(segment: &str) -> String {
+pub(crate) fn encode_path_segment(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
     for byte in segment.as_bytes() {
         match byte {
@@ -43,6 +43,28 @@ fn encode_path_segment(segment: &str) -> String {
 }
 
 const HEX: [u8; 16] = *b"0123456789ABCDEF";
+
+/// Canonical key for matching a registry skill name to a repository path.
+pub fn normalize_skill_key(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last_was_sep = false;
+
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_was_sep = false;
+        } else if !out.is_empty() && !last_was_sep {
+            out.push('-');
+            last_was_sep = true;
+        }
+    }
+
+    if out.ends_with('-') {
+        out.pop();
+    }
+
+    out
+}
 
 /// Check whether a GitHub repository has been renamed by comparing the
 /// API-returned `full_name` against the requested `owner_repo`.
@@ -1865,6 +1887,14 @@ mod tests {
         assert_eq!(
             encode_url_path("skills/my skill/SKILL.md"),
             "skills/my%20skill/SKILL.md"
+        );
+    }
+
+    #[test]
+    fn normalize_skill_key_collapses_separators() {
+        assert_eq!(
+            normalize_skill_key("LinkedIn Profile_Optimizer"),
+            "linkedin-profile-optimizer"
         );
     }
 
