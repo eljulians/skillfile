@@ -632,6 +632,78 @@ fn format_golden_path() {
 }
 
 #[test]
+fn format_and_add_preserve_manifest_comments_and_unknown_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("Skillfile");
+    let original = concat!(
+        "# file header\n\n",
+        "# comment for zebra\nlocal skill zebra.md  # pinned on purpose\n",
+        "\tfuturetype \tskill x   extra  \n",
+        "# comment for alpha\nlocal\tskill\talpha\t\"#drafts/alpha.md\"\n",
+        "local rule upcoming name.md\n\n",
+        "# file footer\n",
+    );
+    std::fs::write(&manifest, original).unwrap();
+    std::fs::write(dir.path().join("new.md"), "# New\n").unwrap();
+
+    let dry_run = sf(dir.path())
+        .args(["format", "--dry-run"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("unknown source type 'futuretype'"));
+    let preview = std::str::from_utf8(&dry_run.get_output().stdout).unwrap();
+    assert_eq!(std::fs::read_to_string(&manifest).unwrap(), original);
+    sf(dir.path()).arg("format").assert().success();
+    assert_eq!(std::fs::read_to_string(&manifest).unwrap(), preview);
+
+    sf(dir.path())
+        .args(["add", "local", "skill", "new.md"])
+        .assert()
+        .success();
+    let formatted = std::fs::read_to_string(&manifest).unwrap();
+    let alpha = "# comment for alpha\nlocal  skill  '#drafts/alpha.md'";
+    let zebra = "# comment for zebra\nlocal  skill  zebra.md  # pinned on purpose";
+    assert!(formatted.find(alpha).unwrap() < formatted.find(zebra).unwrap());
+    assert!(formatted.contains(
+        "# file header\n\n\tfuturetype \tskill x   extra  \nlocal rule upcoming name.md"
+    ));
+    assert!(formatted.ends_with("# file footer\n"));
+    assert!(formatted.contains("\nlocal  skill  new.md\n"));
+    sf(dir.path()).arg("format").assert().success();
+    assert_eq!(std::fs::read_to_string(&manifest).unwrap(), formatted);
+}
+
+#[test]
+fn format_keeps_user_comments_that_match_generated_headings() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("Skillfile");
+    let agent_annotation = "# --- Agents ---\nfuturetype agent example payload\n";
+    let skill_annotation = concat!(
+        "# --- Skills ---\n",
+        "# github  skill  [name]  <owner/repo[@ref]>  <path-or-dir>  [ref]\n\n",
+        "futuretype skill example payload\n",
+    );
+    std::fs::write(
+        &manifest,
+        format!(
+            "install codex local\nlocal agent a.md\nlocal skill s.md\n\n\
+             {agent_annotation}\n{skill_annotation}# install  <platform>  <scope>\n"
+        ),
+    )
+    .unwrap();
+
+    sf(dir.path()).arg("format").assert().success();
+    let formatted = std::fs::read_to_string(&manifest).unwrap();
+    assert!(formatted.contains(agent_annotation));
+    assert!(formatted.contains(skill_annotation));
+    assert!(formatted.ends_with("# install  <platform>  <scope>\n"));
+    assert_eq!(formatted.matches("# --- Agents ---").count(), 2);
+    assert_eq!(formatted.matches("# --- Skills ---").count(), 2);
+    sf(dir.path()).arg("format").assert().success();
+    assert_eq!(std::fs::read_to_string(&manifest).unwrap(), formatted);
+}
+
+#[test]
 fn format_keeps_spaced_local_path_valid() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("my skills")).unwrap();

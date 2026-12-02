@@ -292,4 +292,9 @@ The format is designed for forward compatibility:
 
 **Rule: never change the meaning of existing positional fields.**
 
+When formatting a Skillfile, an immediately preceding comment and an inline
+comment stay with their entry or install target. Standalone comments and
+unrecognized lines are kept in their original relative order after the
+formatted sections. The format command also prints parser warnings.
+
 No format version header is required because of these compatibility guarantees.

@@ -14,6 +14,13 @@ pub struct ParseResult {
     pub warnings: Vec<String>,
 }
 
+/// Source positions in the same order as the parsed entries and targets.
+#[derive(Default)]
+pub struct ManifestLineNumbers {
+    pub entries: Vec<usize>,
+    pub install_targets: Vec<usize>,
+}
+
 /// Infer an entry name from a path or URL (filename stem).
 ///
 /// ```
@@ -487,20 +494,19 @@ fn process_source_line(parts: &[String], lineno: usize, acc: &mut ParseAccumulat
 
 pub fn parse_manifest(manifest_path: &Path) -> Result<ParseResult, SkillfileError> {
     let raw_bytes = std::fs::read(manifest_path)?;
+    Ok(parse_manifest_text(&String::from_utf8_lossy(&raw_bytes)).0)
+}
 
-    // Strip UTF-8 BOM if present
-    let text = if raw_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        String::from_utf8_lossy(&raw_bytes[3..]).into_owned()
-    } else {
-        String::from_utf8_lossy(&raw_bytes).into_owned()
-    };
-
+/// Parse text and report the one-based line numbers of accepted statements.
+pub fn parse_manifest_text(text: &str) -> (ParseResult, ManifestLineNumbers) {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut acc = ParseAccumulator {
         entries: Vec::new(),
         install_targets: Vec::new(),
         warnings: Vec::new(),
         seen_names: HashSet::new(),
     };
+    let mut lines = ManifestLineNumbers::default();
 
     for (lineno, raw) in text.lines().enumerate() {
         let lineno = lineno + 1; // 1-indexed
@@ -520,6 +526,8 @@ pub fn parse_manifest(manifest_path: &Path) -> Result<ParseResult, SkillfileErro
             continue;
         }
 
+        let entry_count = acc.entries.len();
+        let target_count = acc.install_targets.len();
         match parts[0].as_str() {
             "install" => parse_install_line(&parts, lineno, &mut acc),
             "install-path" => parse_install_path_line(&parts, lineno, &mut acc),
@@ -532,15 +540,24 @@ pub fn parse_manifest(manifest_path: &Path) -> Result<ParseResult, SkillfileErro
                 ));
             }
         }
+        if acc.entries.len() > entry_count {
+            lines.entries.push(lineno);
+        }
+        if acc.install_targets.len() > target_count {
+            lines.install_targets.push(lineno);
+        }
     }
 
-    Ok(ParseResult {
-        manifest: Manifest {
-            entries: acc.entries,
-            install_targets: acc.install_targets,
+    (
+        ParseResult {
+            manifest: Manifest {
+                entries: acc.entries,
+                install_targets: acc.install_targets,
+            },
+            warnings: acc.warnings,
         },
-        warnings: acc.warnings,
-    })
+        lines,
+    )
 }
 
 #[must_use]
