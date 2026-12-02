@@ -22,6 +22,16 @@ pub enum DirInstallMode {
     Nested,
 }
 
+impl DirInstallMode {
+    /// Files tracked for this layout, excluding cache metadata.
+    pub fn tracks_file(self, path: &Path) -> bool {
+        match self {
+            Self::Flat => path.extension().is_some_and(|extension| extension == "md"),
+            Self::Nested => path.file_name().is_some_and(|name| name != ".meta"),
+        }
+    }
+}
+
 /// The deployment result: a map of `{patch_key: installed_path}`.
 ///
 /// Keys match the relative paths used in `.skillfile/patches/` so patch lookups
@@ -352,10 +362,7 @@ fn collect_walkdir_relative(base: &Path) -> HashMap<String, PathBuf> {
 fn collect_flat_installed(vdir: &Path, target_dir: &Path) -> HashMap<String, PathBuf> {
     let mut result = HashMap::new();
     for file in walkdir(vdir) {
-        if file
-            .extension()
-            .is_none_or(|ext| ext.to_string_lossy() != "md")
-        {
+        if !DirInstallMode::Flat.tracks_file(&file) {
             continue;
         }
         let dest = target_dir.join(file.file_name().unwrap_or_default());
@@ -373,7 +380,7 @@ fn collect_flat_installed(vdir: &Path, target_dir: &Path) -> HashMap<String, Pat
 fn deploy_flat(source_dir: &Path, target_dir: &Path, opts: &InstallOptions) -> DeployResult {
     let mut md_files: Vec<PathBuf> = walkdir(source_dir)
         .into_iter()
-        .filter(|f| f.extension().is_some_and(|ext| ext == "md"))
+        .filter(|file| DirInstallMode::Flat.tracks_file(file))
         .collect();
     md_files.sort();
 
