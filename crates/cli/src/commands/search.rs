@@ -15,7 +15,9 @@ use skillfile_sources::registry::{
     fetch_agentskill_github_meta, parse_registry_name, scrape_github_meta_from_page, RegistryId,
     SearchResponse, SearchResult, SearchSession, SessionOptions,
 };
-use skillfile_sources::resolver::{fetch_github_file, try_list_repo_skill_entries, GithubFetch};
+use skillfile_sources::resolver::{
+    fetch_github_file, normalize_skill_key, try_list_repo_skill_entries, GithubFetch,
+};
 
 use super::add::{cmd_add, entry_from_github, GithubEntryArgs};
 
@@ -405,27 +407,6 @@ fn entry_name_key(path: &str) -> String {
     normalize_skill_key(key)
 }
 
-fn normalize_skill_key(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut last_was_sep = false;
-
-    for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            last_was_sep = false;
-        } else if !out.is_empty() && !last_was_sep {
-            out.push('-');
-            last_was_sep = true;
-        }
-    }
-
-    if out.ends_with('-') {
-        out.pop();
-    }
-
-    out
-}
-
 fn probe_common_skill_paths(
     client: &dyn HttpClient,
     owner_repo: &str,
@@ -745,14 +726,6 @@ mod tests {
         fn post_json(&self, _url: &str, _body: &str) -> Result<Vec<u8>, SkillfileError> {
             Err(SkillfileError::Network("unexpected post".into()))
         }
-    }
-
-    #[test]
-    fn normalize_skill_key_collapses_separators() {
-        assert_eq!(
-            normalize_skill_key("LinkedIn Profile_Optimizer"),
-            "linkedin-profile-optimizer"
-        );
     }
 
     #[test]

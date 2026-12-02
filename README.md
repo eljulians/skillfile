@@ -87,6 +87,8 @@ skillfile search "code review"
 
 In a terminal, search opens an interactive browser with a preview pane and an add flow for the selected skill or agent. More results load as you scroll towards the end of the list (`PgUp`/`PgDn` jump a screen at a time). It searches [agentskill.sh](https://agentskill.sh) and [skills.sh](https://skills.sh) by default; set `SKILLHUB_API_KEY` to include skillhub.club too.
 
+For skills.sh results, the preview uses the registry page when it cannot find a matching Markdown file on GitHub. A repository-root `SKILL.md` must name the selected skill in its frontmatter.
+
 Use `--min-score` to focus on higher-trust results, `--registry` to search one registry, or `--json` / `--no-interactive` for scripts and pipelines. Scripted output returns 20 results unless you pass `--limit` (up to 1000):
 
 ```bash
