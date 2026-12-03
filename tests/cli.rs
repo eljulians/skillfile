@@ -61,6 +61,16 @@ fn version_flag_exits_zero() {
 }
 
 #[test]
+fn search_help_lists_the_npm_registry() {
+    skillfile_cmd()
+        .args(["search", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--registry npmjs.com"))
+        .stdout(predicate::str::contains("tagged agent-skills"));
+}
+
+#[test]
 fn completions_zsh_outputs_dynamic_registration() {
     skillfile_cmd()
         .args(["completions", "zsh"])

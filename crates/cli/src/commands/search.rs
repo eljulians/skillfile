@@ -205,6 +205,11 @@ fn interactive_select(
         return Ok(());
     }
 
+    if item.registry == RegistryId::Npm && source_repo.is_none() {
+        eprintln!("  This npm package has no GitHub repository to add. Open the package page for details.");
+        return Ok(());
+    }
+
     let Some(entity_type) =
         prompt_result(inquire::Select::new("Entity type:", vec!["skill", "agent"]).prompt())?
     else {
@@ -223,7 +228,11 @@ fn interactive_select(
         println!("  path: {entry_path}");
         entry_path
     } else {
-        let Some(p) = resolve_skill_path(&owner_repo, &item.name, entity_type)? else {
+        let skill_name = match item.registry {
+            RegistryId::Npm => item.name.rsplit('/').next().unwrap_or(&item.name),
+            _ => &item.name,
+        };
+        let Some(p) = resolve_skill_path(&owner_repo, skill_name, entity_type)? else {
             return Ok(());
         };
         p

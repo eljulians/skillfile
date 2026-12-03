@@ -43,6 +43,7 @@ struct RegistryCursor {
     registry: Box<dyn Registry>,
     next_page: u32,
     exhausted: bool,
+    returned: usize,
     total: usize,
 }
 
@@ -50,10 +51,9 @@ impl RegistryCursor {
     fn advance(&mut self, page: &RegistryPage) {
         self.next_page += 1;
         self.exhausted = !page.has_more;
-        self.total = page
-            .total_hint
-            .unwrap_or(self.total + page.items.len())
-            .max(self.total + page.items.len());
+        self.returned += page.items.len();
+        // A reported total covers the whole search, including pages seen so far.
+        self.total = page.total_hint.unwrap_or(self.total).max(self.returned);
     }
 
     /// Apply one fetch outcome. A failure retires the cursor so it is not
@@ -106,6 +106,7 @@ impl SearchSession {
                 registry,
                 next_page: 1,
                 exhausted: false,
+                returned: 0,
                 total: 0,
             })
             .collect();
@@ -505,17 +506,29 @@ mod tests {
     fn total_hint_uses_reported_totals_and_never_undercounts() {
         let (reg, _) = fake(
             RegistryId::AgentskillSh,
-            vec![Ok(RegistryPage {
-                items: vec![item("a", 1)],
-                has_more: true,
-                total_hint: Some(101),
-            })],
+            vec![
+                Ok(RegistryPage {
+                    items: vec![item("a", 1)],
+                    has_more: true,
+                    total_hint: Some(101),
+                }),
+                Ok(RegistryPage {
+                    items: vec![item("b", 1)],
+                    has_more: true,
+                    total_hint: Some(101),
+                }),
+                page(vec![item("c", 1)], false),
+            ],
         );
         let (unreported, _) = fake(
             RegistryId::SkillsSh,
             vec![page(vec![item("s", 1), item("t", 1)], false)],
         );
         let mut s = session(vec![reg, unreported], SessionOptions::default());
+        s.next_page(&no_http()).unwrap();
+        assert_eq!(s.total_hint(), 103);
+        s.next_page(&no_http()).unwrap();
+        assert_eq!(s.total_hint(), 103);
         s.next_page(&no_http()).unwrap();
         assert_eq!(s.total_hint(), 103);
     }
