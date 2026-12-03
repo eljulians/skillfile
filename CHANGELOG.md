@@ -6,6 +6,10 @@ All notable changes to skillfile are documented here.
 
 ## Unreleased
 
+### Added
+
+- Search npm packages tagged `agent-skills` with `skillfile search --registry npmjs.com` by @Boulea7
+
 ## v1.10.0 - 27-11-2026
 
 ### Added

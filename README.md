@@ -93,7 +93,10 @@ Use `--min-score` to focus on higher-trust results, `--registry` to search one r
 skillfile search linting --min-score 80
 skillfile search docker --registry agentskill.sh --no-interactive
 skillfile search testing --json --limit 200
+skillfile search reviewer --registry npmjs.com
 ```
+
+The npm search finds packages tagged `agent-skills` and needs no credentials. If a package links to a GitHub repository, selecting the package lets you find and add a skill from that repository. Otherwise the result shows the npm package page. Skillfile does not install npm tarballs.
 
 ## Update without losing local edits
 

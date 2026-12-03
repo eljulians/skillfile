@@ -225,13 +225,19 @@ pub struct BearerPost<'a> {
 /// - Connection pooling / agent reuse
 /// - Error mapping to [`SkillfileError`]
 ///
-/// The trait has three methods covering the HTTP patterns in this codebase:
+/// The trait covers the HTTP patterns in this codebase:
 /// - `get_bytes`: raw file downloads (content from `raw.githubusercontent.com`)
+/// - `get_public_bytes`: public downloads without credentials (e.g. registry search)
 /// - `get_json`: GitHub API calls that may return 4xx gracefully
 /// - `post_json`: POST with JSON body (used by some registry APIs)
 pub trait HttpClient: Send + Sync {
     /// Returns `Err(SkillfileError::Network)` on HTTP errors (including 404).
     fn get_bytes(&self, url: &str) -> Result<Vec<u8>, SkillfileError>;
+
+    /// Fetch public bytes without looking up or forwarding source credentials.
+    fn get_public_bytes(&self, url: &str) -> Result<Vec<u8>, SkillfileError> {
+        self.get_bytes(url)
+    }
 
     /// GET a URL with `Accept: application/vnd.github.v3+json` header.
     ///
@@ -479,6 +485,11 @@ impl Default for UreqClient {
 }
 
 impl HttpClient for UreqClient {
+    fn get_public_bytes(&self, url: &str) -> Result<Vec<u8>, SkillfileError> {
+        self.get_bytes_inner(url, false)
+            .map_err(HttpAttemptError::into_skillfile)
+    }
+
     fn get_bytes(&self, url: &str) -> Result<Vec<u8>, SkillfileError> {
         let had_auth =
             github_token().for_url(url).is_some() || gitlab_token().for_url(url).is_some();

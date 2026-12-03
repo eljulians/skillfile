@@ -1,7 +1,6 @@
 //! Registry client for searching community skills and agents.
 //!
-//! Queries multiple registries (agentskill.sh, skills.sh, skillhub.club) for
-//! published skills and agents. Each registry implements the [`Registry`] trait
+//! Queries community registries for published skills and agents. Each registry implements the [`Registry`] trait
 //! and serves results one page at a time. [`SearchSession`] pages through all
 //! of them incrementally; the `search_*` functions collect a fixed number of
 //! results into a [`SearchResponse`].
@@ -18,6 +17,7 @@
 //! ```
 
 pub mod agentskill;
+mod npm;
 mod scrape;
 mod session;
 mod skillhub;
@@ -33,6 +33,7 @@ use skillfile_core::error::SkillfileError;
 
 // Re-export registry implementations for `all_registries()` and `search_registry_with_client()`.
 use agentskill::AgentskillSh;
+use npm::Npm;
 use skillhub::SkillhubClub;
 use skillssh::SkillsSh;
 
@@ -58,6 +59,8 @@ pub enum RegistryId {
     SkillsSh,
     #[serde(rename = "skillhub.club")]
     SkillhubClub,
+    #[serde(rename = "npmjs.com")]
+    Npm,
 }
 
 impl RegistryId {
@@ -66,6 +69,7 @@ impl RegistryId {
             Self::AgentskillSh => "agentskill.sh",
             Self::SkillsSh => "skills.sh",
             Self::SkillhubClub => "skillhub.club",
+            Self::Npm => "npmjs.com",
         }
     }
 
@@ -90,6 +94,7 @@ impl std::str::FromStr for RegistryId {
             "agentskill.sh" => Ok(Self::AgentskillSh),
             "skills.sh" => Ok(Self::SkillsSh),
             "skillhub.club" => Ok(Self::SkillhubClub),
+            "npmjs.com" => Ok(Self::Npm),
             _ => Err(format!("unknown registry: {s}")),
         }
     }
@@ -195,11 +200,12 @@ pub(crate) fn registry_for(id: RegistryId) -> Box<dyn Registry> {
         RegistryId::AgentskillSh => Box::new(AgentskillSh),
         RegistryId::SkillsSh => Box::new(SkillsSh),
         RegistryId::SkillhubClub => Box::new(SkillhubClub),
+        RegistryId::Npm => Box::new(Npm),
     }
 }
 
 /// Valid registry names for `--registry` flag validation.
-pub const REGISTRY_NAMES: &[&str] = &["agentskill.sh", "skills.sh", "skillhub.club"];
+pub const REGISTRY_NAMES: &[&str] = &["agentskill.sh", "skills.sh", "skillhub.club", "npmjs.com"];
 
 /// Parse a `--registry` value.
 ///
@@ -538,7 +544,7 @@ mod tests {
     fn registry_names_covers_all_known() {
         assert_eq!(
             REGISTRY_NAMES,
-            &["agentskill.sh", "skills.sh", "skillhub.club"]
+            &["agentskill.sh", "skills.sh", "skillhub.club", "npmjs.com"]
         );
     }
 

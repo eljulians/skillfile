@@ -335,6 +335,8 @@ Search community registries for skills and agents.
 By default, queries agentskill.sh (110K+ skills, public) and skills.sh.
 Use --registry to target a single registry. skillhub.club is included
 automatically when SKILLHUB_API_KEY is set.
+Use --registry npmjs.com to search npm packages tagged agent-skills.
+Packages that link to GitHub can be added from that repository.
 
 In interactive mode (the default when a terminal is attached), results
 are shown in a navigable TUI with a preview pane. More results load
@@ -357,6 +359,7 @@ Examples:
   skillfile search testing --json          Machine-readable output (20 results)
   skillfile search testing --json --limit 300
   skillfile search docker --registry agentskill.sh
+  skillfile search reviewer --registry npmjs.com
   skillfile search docker --no-interactive Plain text, no TUI")]
     Search {
         /// Search query
