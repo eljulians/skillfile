@@ -144,12 +144,14 @@ pub fn format_parts(entry: &Entry) -> Vec<String> {
     parts.into_iter().map(|part| quote_field(&part)).collect()
 }
 
+pub(crate) fn read_meta(vdir: &Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(vdir.join(".meta")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
 #[must_use]
 pub fn meta_sha(vdir: &Path) -> Option<String> {
-    let meta_path = vdir.join(".meta");
-    let text = std::fs::read_to_string(&meta_path).ok()?;
-    let data: serde_json::Value = serde_json::from_str(&text).ok()?;
-    data["sha"].as_str().map(ToString::to_string)
+    read_meta(vdir)?["sha"].as_str().map(ToString::to_string)
 }
 
 #[cfg(test)]

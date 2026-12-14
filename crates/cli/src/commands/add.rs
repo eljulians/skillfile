@@ -1163,7 +1163,17 @@ mod tests {
             let cache = dir.join(".skillfile/cache/skills").join(name);
             std::fs::create_dir_all(&cache).unwrap();
             std::fs::write(cache.join(format!("{name}.md")), format!("# {name}\n")).unwrap();
-            std::fs::write(cache.join(".meta"), r#"{"sha":"abc123"}"#).unwrap();
+            std::fs::write(
+                cache.join(".meta"),
+                serde_json::json!({
+                    "source_type": "github",
+                    "owner_repo": "owner/repo",
+                    "path_in_repo": format!("skills/{name}.md"),
+                    "sha": "abc123",
+                })
+                .to_string(),
+            )
+            .unwrap();
         }
         let lock = serde_json::Value::Object(lock);
         std::fs::write(
