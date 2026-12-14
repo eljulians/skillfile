@@ -14,7 +14,7 @@ use crate::resolver::{
     list_github_dir_recursive, list_gitlab_dir_recursive, resolve_github_sha, resolve_gitlab_sha,
     DirEntry, GithubFetch, GitlabFetch,
 };
-use crate::strategy::{content_file, is_cached_dir_entry, is_dir_entry, meta_sha};
+use crate::strategy::{content_file, is_cached_dir_entry, is_dir_entry, read_meta};
 
 pub const VENDOR_DIR: &str = ".skillfile/cache";
 static CACHE_TX_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -154,6 +154,32 @@ fn content_exists(entry: &Entry, vdir: &Path) -> bool {
             !cf.is_empty() && vdir.join(&cf).exists()
         }
     }
+}
+
+fn cached_remote_sha(entry: &Entry, vdir: &Path, host: Option<&str>) -> Option<String> {
+    let (SourceFields::Github {
+        owner_repo,
+        path_in_repo,
+        ..
+    }
+    | SourceFields::Gitlab {
+        owner_repo,
+        path_in_repo,
+        ..
+    }) = &entry.source
+    else {
+        return None;
+    };
+    let meta = read_meta(vdir)?;
+    // The ref can change while the lock still selects the same SHA.
+    if meta["source_type"].as_str() != Some(entry.source_type())
+        || meta["owner_repo"].as_str() != Some(owner_repo)
+        || meta["path_in_repo"].as_str() != Some(path_in_repo)
+        || host.is_some_and(|host| meta["host"].as_str() != Some(host))
+    {
+        return None;
+    }
+    meta["sha"].as_str().map(str::to_owned)
 }
 
 fn remote_repo_ref(entry: &Entry) -> Option<(&str, &str, ForgeType)> {
@@ -661,12 +687,12 @@ fn sync_github_core(
     } else {
         params.locked.get(&key).map(|le| le.sha.clone())
     };
-    let meta = meta_sha(&vdir);
+    let cached_sha = cached_remote_sha(entry, &vdir, None);
     let has_content = content_exists(entry, &vdir);
 
-    // Skip if locked SHA matches meta and content exists
+    // Skip if the cached source and locked SHA match and content exists
     if let Some(ref ls) = locked_sha {
-        if meta.as_deref() == Some(ls.as_str()) && has_content {
+        if cached_sha.as_deref() == Some(ls.as_str()) && has_content {
             progress!("{label}: up to date (sha={})", short_sha(ls));
             return Ok(None);
         }
@@ -685,7 +711,7 @@ fn sync_github_core(
     };
 
     // After resolving SHA on --update, skip download if cache is current
-    if params.update && meta.as_deref() == Some(sha.as_str()) && has_content {
+    if params.update && cached_sha.as_deref() == Some(sha.as_str()) && has_content {
         progress!("{label}: up to date (sha={})", short_sha(&sha));
         let raw_url = params
             .locked
@@ -1008,12 +1034,12 @@ fn sync_gitlab_core(
     } else {
         params.locked.get(&key).map(|le| le.sha.clone())
     };
-    let meta = meta_sha(&vdir);
+    let cached_sha = cached_remote_sha(entry, &vdir, Some(&host));
     let has_content = content_exists(entry, &vdir);
 
-    // Skip if locked SHA matches meta and content exists
+    // Skip if the cached source and locked SHA match and content exists
     if let Some(ref ls) = locked_sha {
-        if meta.as_deref() == Some(ls.as_str()) && has_content {
+        if cached_sha.as_deref() == Some(ls.as_str()) && has_content {
             progress!("{label}: up to date (sha={})", short_sha(ls));
             return Ok(None);
         }
@@ -1032,7 +1058,7 @@ fn sync_gitlab_core(
     };
 
     // After resolving SHA on --update, skip download if cache is current
-    if params.update && meta.as_deref() == Some(sha.as_str()) && has_content {
+    if params.update && cached_sha.as_deref() == Some(sha.as_str()) && has_content {
         progress!("{label}: up to date (sha={})", short_sha(&sha));
         let raw_url = params
             .locked
@@ -2033,6 +2059,115 @@ mod tests {
         assert!(result.is_ok(), "unexpected error: {result:?}");
         // Lock entry must remain unchanged
         assert_eq!(ctx.locked["github/skill/my-skill"].sha, sha);
+    }
+
+    fn remote_cache_fixture(
+        forge: ForgeType,
+        sha: &str,
+    ) -> (Entry, &'static str, &'static str, String) {
+        let path = "skills/my-skill.md";
+        match forge {
+            ForgeType::Github => (
+                skill_entry("my-skill", path),
+                "owner/repo",
+                "https://api.github.com/repos/owner/repo/commits/main",
+                format!("https://raw.githubusercontent.com/owner/repo/{sha}/{path}"),
+            ),
+            ForgeType::Gitlab => (
+                gitlab_skill_entry("my-skill", path),
+                "group/project",
+                "https://gitlab.com/api/v4/projects/group%2Fproject/repository/commits/main",
+                format!("https://gitlab.com/api/v4/projects/group%2Fproject/repository/files/skills%2Fmy-skill.md/raw?ref={sha}"),
+            ),
+        }
+    }
+
+    fn check_remote_cache(forge: ForgeType, update: bool, stale_field: Option<(&str, &str)>) {
+        let sha = "aabbccdd1122334455667788aabbccdd11223344";
+        let path = "skills/my-skill.md";
+        let (entry, owner_repo, sha_url, raw_url) = remote_cache_fixture(forge, sha);
+        let dir = tempfile::tempdir().unwrap();
+        let vdir = vendor_dir_for(&entry, dir.path());
+        std::fs::create_dir_all(&vdir).unwrap();
+        let mut meta = serde_json::json!({
+            "source_type": entry.source_type(),
+            "host": "gitlab.com",
+            "owner_repo": owner_repo,
+            "path_in_repo": path,
+            "ref": "old-ref",
+            "sha": sha,
+            "raw_url": &raw_url,
+        });
+        if let Some((field, value)) = stale_field {
+            meta[field] = value.into();
+        }
+        let content_path = vdir.join("my-skill.md");
+        std::fs::write(vdir.join(".meta"), meta.to_string()).unwrap();
+        std::fs::write(&content_path, "# Cached").unwrap();
+        let mut ctx = make_sync_ctx(dir.path());
+        ctx.update = update;
+        let key = format!("{}/skill/my-skill", entry.source_type());
+        ctx.locked.insert(
+            key.clone(),
+            LockEntry {
+                sha: sha.into(),
+                raw_url: raw_url.clone(),
+            },
+        );
+
+        let mut client = MockClient::new();
+        if update {
+            client = client.with_json(
+                sha_url,
+                Some(serde_json::json!({"sha": sha, "id": sha}).to_string()),
+            );
+        }
+        let expected = if stale_field.is_some() {
+            client = client.with_bytes(raw_url, b"# Fetched".to_vec());
+            "# Fetched"
+        } else {
+            "# Cached"
+        };
+        sync_entry(&client, &entry, &mut ctx).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(content_path).unwrap(),
+            expected,
+            "{forge:?}, update={update}, stale_field={stale_field:?}",
+        );
+        assert_eq!(ctx.locked[&key].sha, sha);
+    }
+
+    #[test]
+    fn sync_locked_remote_cache_requires_matching_source() {
+        for forge in [ForgeType::Github, ForgeType::Gitlab] {
+            check_remote_cache(forge, false, Some(("path_in_repo", "previous/my-skill.md")));
+            check_remote_cache(forge, false, Some(("owner_repo", "previous/repo")));
+        }
+    }
+
+    #[test]
+    fn sync_update_remote_cache_requires_matching_source() {
+        for forge in [ForgeType::Github, ForgeType::Gitlab] {
+            check_remote_cache(forge, true, Some(("path_in_repo", "previous/my-skill.md")));
+            check_remote_cache(forge, true, Some(("owner_repo", "previous/repo")));
+        }
+    }
+
+    #[test]
+    fn sync_remote_cache_reuses_matching_source_and_sha_after_ref_change() {
+        for forge in [ForgeType::Github, ForgeType::Gitlab] {
+            check_remote_cache(forge, false, None);
+            check_remote_cache(forge, true, None);
+        }
+    }
+
+    #[test]
+    fn sync_gitlab_cache_requires_matching_host() {
+        check_remote_cache(
+            ForgeType::Gitlab,
+            false,
+            Some(("host", "gitlab.example.test")),
+        );
     }
 
     // -----------------------------------------------------------------------

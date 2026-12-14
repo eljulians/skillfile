@@ -32,7 +32,13 @@ fn write_cached_remote_skill(root: &std::path::Path, name: &str) {
     std::fs::write(cache_dir.join(format!("{name}.md")), UPSTREAM_SKILL).unwrap();
     std::fs::write(
         cache_dir.join(".meta"),
-        format!(r#"{{"sha":"{LOCKED_SHA}"}}"#),
+        serde_json::json!({
+            "source_type": "github",
+            "owner_repo": "owner/repo",
+            "path_in_repo": format!("skills/{name}.md"),
+            "sha": LOCKED_SHA,
+        })
+        .to_string(),
     )
     .unwrap();
 }

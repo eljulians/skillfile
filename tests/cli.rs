@@ -808,7 +808,13 @@ fn write_multi_target_skill_fixture(dir: &Path, name: &str) {
     .unwrap();
     std::fs::write(
         vdir.join(".meta"),
-        r#"{"sha":"abc123def456abc123def456abc123def456abc1"}"#,
+        serde_json::json!({
+            "source_type": "github",
+            "owner_repo": "owner/repo",
+            "path_in_repo": format!("skills/{name}.md"),
+            "sha": "abc123def456abc123def456abc123def456abc1",
+        })
+        .to_string(),
     )
     .unwrap();
 
