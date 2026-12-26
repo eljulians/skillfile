@@ -36,7 +36,8 @@ pub fn infer_name(path_or_url: &str) -> String {
 ///
 /// Names made only of dots (`.`, `..`, `...`) are rejected because they
 /// resolve to the current or parent directory once used as a path component.
-fn is_valid_name(name: &str) -> bool {
+#[must_use]
+pub fn is_valid_name(name: &str) -> bool {
     !name.is_empty()
         && !name.chars().all(|c| c == '.')
         && name

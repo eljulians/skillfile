@@ -726,6 +726,34 @@ fn add_preserves_manifest_entry_without_trailing_newline() {
 }
 
 #[test]
+fn add_rejects_name_that_would_corrupt_the_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = "local  skill  skills/existing.md\n";
+    std::fs::write(dir.path().join("Skillfile"), manifest).unwrap();
+
+    for name in ["http-fetcher", "a/b", "my skill"] {
+        let output = sf(dir.path())
+            .env(
+                "SKILLFILE_CONFIG_PATH",
+                dir.path().join("missing-config.toml"),
+            )
+            .args(["add", "url", "skill", "https://example.com/skill.md"])
+            .args(["--name", name])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success(), "'{name}' should be rejected");
+        assert!(
+            stderr.contains(&format!("invalid name '{name}'")),
+            "unexpected error for '{name}': {stderr}"
+        );
+        let text = std::fs::read_to_string(dir.path().join("Skillfile")).unwrap();
+        assert_eq!(text, manifest, "'{name}' changed the manifest");
+    }
+}
+
+#[test]
 fn add_then_remove() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("skills")).unwrap();

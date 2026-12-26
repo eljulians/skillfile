@@ -7,7 +7,10 @@ use skillfile_core::lock::{read_lock, write_lock};
 use skillfile_core::models::{
     EntityType, Entry, InstallOptions, Manifest, SourceFields, DEFAULT_REF,
 };
-use skillfile_core::parser::{infer_name, parse_manifest, parse_owner_repo_ref, MANIFEST_NAME};
+use skillfile_core::parser::{
+    infer_name, is_valid_name, parse_manifest, parse_manifest_line, parse_owner_repo_ref,
+    MANIFEST_NAME,
+};
 use skillfile_deploy::install::{
     capture_install_snapshot, install_entry_with_outcome, InstallOutcome, InstallSkipReason,
     InstallSnapshot,
@@ -465,6 +468,24 @@ fn append_and_format_entry(entry: &Entry, manifest_path: &Path) -> Result<String
     Ok(original)
 }
 
+/// The parser tells the name apart from the other fields by its shape, so a
+/// name that is valid on its own can still turn into the URL or the path.
+fn ensure_name_is_parseable(entry: &Entry, line: &str) -> Result<(), SkillfileError> {
+    if !is_valid_name(&entry.name) {
+        return Err(SkillfileError::Manifest(format!(
+            "invalid name '{}' — names must match [a-zA-Z0-9._-] and not be only dots",
+            entry.name
+        )));
+    }
+    if parse_manifest_line(line).is_some_and(|parsed| parsed != *entry) {
+        return Err(SkillfileError::Manifest(format!(
+            "invalid name '{}' — `{line}` would be read back as a different entry",
+            entry.name
+        )));
+    }
+    Ok(())
+}
+
 pub fn cmd_add(entry: &Entry, repo_root: &Path) -> Result<(), SkillfileError> {
     let manifest_path = repo_root.join(MANIFEST_NAME);
     if !manifest_path.exists() {
@@ -489,6 +510,7 @@ pub fn cmd_add(entry: &Entry, repo_root: &Path) -> Result<(), SkillfileError> {
     }
 
     let line = format_line(entry);
+    ensure_name_is_parseable(entry, &line)?;
     let original_manifest = append_and_format_entry(entry, &manifest_path)?;
 
     let result = parse_manifest(&manifest_path)?;
@@ -852,6 +874,57 @@ mod tests {
         let result = cmd_add(&entry, dir.path());
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("already exists"));
+    }
+
+    #[test]
+    fn add_rejects_names_the_parser_would_skip() {
+        for name in ["a/b", "my skill", "..", ""] {
+            let dir = tempfile::tempdir().unwrap();
+            write_manifest(dir.path(), "local  skill  skills/foo.md\n");
+            let entry = entry_from_local("skill", "skills/bar.md", Some(name));
+
+            let error = cmd_add(&entry, dir.path()).unwrap_err().to_string();
+
+            assert!(
+                error.contains(&format!("invalid name '{name}'")),
+                "unexpected error for '{name}': {error}"
+            );
+            let text = std::fs::read_to_string(dir.path().join(MANIFEST_NAME)).unwrap();
+            assert_eq!(text, "local  skill  skills/foo.md\n");
+        }
+    }
+
+    #[test]
+    fn add_rejects_names_read_back_as_another_field() {
+        let entries = [
+            entry_from_url("skill", "https://example.com/a.md", Some("http-fetcher")),
+            entry_from_local("skill", "skills/foo.md", Some("notes.md")),
+        ];
+        for entry in entries {
+            let dir = tempfile::tempdir().unwrap();
+            write_manifest(dir.path(), "");
+
+            let error = cmd_add(&entry, dir.path()).unwrap_err().to_string();
+
+            assert!(
+                error.contains("would be read back as a different entry"),
+                "unexpected error for '{}': {error}",
+                entry.name
+            );
+            let text = std::fs::read_to_string(dir.path().join(MANIFEST_NAME)).unwrap();
+            assert_eq!(text, "");
+        }
+    }
+
+    #[test]
+    fn add_accepts_http_prefix_where_the_parser_does() {
+        let dir = tempfile::tempdir().unwrap();
+        write_manifest(dir.path(), "");
+        let entry = entry_from_local("skill", "skills/foo.md", Some("http-fetcher"));
+        cmd_add(&entry, dir.path()).unwrap();
+
+        let text = std::fs::read_to_string(dir.path().join(MANIFEST_NAME)).unwrap();
+        assert!(text.contains("local  skill  http-fetcher  skills/foo.md"));
     }
 
     #[test]
