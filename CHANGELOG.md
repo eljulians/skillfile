@@ -6,6 +6,10 @@ All notable changes to skillfile are documented here.
 
 ## Unreleased
 
+### Fixed
+
+- **`add` rejects names the manifest cannot hold** - `--name` values such as `a/b`, `my skill`, or `http-fetcher` for a `url` entry now fail before anything is written, instead of leaving a Skillfile line that is skipped or read back as a different entry by @7GMA
+
 ## v1.10.0 - 27-11-2026
 
 ### Added
