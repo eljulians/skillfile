@@ -1709,6 +1709,55 @@ fn install_update_restores_existing_nested_dir_when_copy_fails() {
 
 /// Local directory entries must be deployed as directories, not empty .md files.
 ///
+/// `install` leaves deployed files alone, so `install --dry-run` must not announce
+/// copies for them.
+#[test]
+fn install_dry_run_only_lists_files_install_would_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let skill_dir = dir.path().join("skills/bundle");
+    let agent_dir = dir.path().join("agents/team");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(skill_dir.join("SKILL.md"), "# Bundle\n").unwrap();
+    std::fs::write(agent_dir.join("lead.md"), "# Lead\n").unwrap();
+    std::fs::write(dir.path().join("skills/simple.md"), "# Simple\n").unwrap();
+    std::fs::write(
+        dir.path().join("Skillfile"),
+        "install  claude-code  local\n\
+         local  skill  bundle  skills/bundle\n\
+         local  skill  simple  skills/simple.md\n\
+         local  agent  team  agents/team\n",
+    )
+    .unwrap();
+    let copies = |args: &[&str]| {
+        let output = sf(dir.path()).args(args).output().unwrap();
+        assert!(output.status.success());
+        let mut lines: Vec<String> = String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .filter(|line| line.contains(" -> "))
+            .map(|line| line.replace(" [copy, dry-run]", ""))
+            .collect();
+        lines.sort();
+        lines
+    };
+
+    let planned = copies(&["install", "--dry-run"]);
+    assert_eq!(planned.len(), 3, "unexpected plan: {planned:?}");
+    assert!(!dir.path().join(".claude").exists());
+    assert_eq!(copies(&["install"]).len(), 3);
+    let planned = copies(&["install", "--dry-run"]);
+    assert_eq!(planned.len(), 0, "unexpected plan: {planned:?}");
+
+    std::fs::create_dir_all(skill_dir.join("docs")).unwrap();
+    std::fs::write(skill_dir.join("docs/usage.md"), "# Usage\n").unwrap();
+    std::fs::write(agent_dir.join("dev.md"), "# Dev\n").unwrap();
+
+    let planned = copies(&["install", "--dry-run"]);
+    assert_eq!(planned.len(), 2, "unexpected plan: {planned:?}");
+    assert!(!dir.path().join(".claude/skills/bundle/docs").exists());
+    assert_eq!(copies(&["install"]), planned);
+}
+
 /// Regression test: is_dir_entry() only inspected GitHub path_in_repo and
 /// returned false for all local entries. When the local path was a directory,
 /// deploy_entry treated it as a single file, fs::copy(dir, file.md) failed

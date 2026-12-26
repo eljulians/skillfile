@@ -235,8 +235,12 @@ impl PlatformAdapter for FileSystemAdapter {
 
         let dest_is_real_dir = std::fs::symlink_metadata(&dest)
             .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink());
-        if is_dir && dest_is_real_dir && !req.opts.overwrite && !req.opts.dry_run {
-            return copy_missing_dir(req.source, &dest, req.source).unwrap_or_default();
+        if is_dir && dest_is_real_dir && !req.opts.overwrite {
+            let copy = MissingCopy {
+                source_root: req.source,
+                dry_run: req.opts.dry_run,
+            };
+            return copy_missing_dir(req.source, &dest, &copy).unwrap_or_default();
         }
 
         if !place_file(
@@ -377,19 +381,7 @@ fn deploy_flat(source_dir: &Path, target_dir: &Path, opts: &InstallOptions) -> D
         .collect();
     md_files.sort();
 
-    if opts.dry_run {
-        for src in md_files.iter().filter(|s| s.file_name().is_some()) {
-            let name = src.file_name().unwrap_or_default();
-            progress!(
-                "  {} -> {} [copy, dry-run]",
-                name.to_string_lossy(),
-                target_dir.join(name).display()
-            );
-        }
-        return HashMap::new();
-    }
-
-    if std::fs::create_dir_all(target_dir).is_err() {
+    if !opts.dry_run && std::fs::create_dir_all(target_dir).is_err() {
         return HashMap::new();
     }
     let mut result = HashMap::new();
@@ -405,7 +397,8 @@ fn deploy_flat(source_dir: &Path, target_dir: &Path, opts: &InstallOptions) -> D
                 is_dir: false,
             },
             opts,
-        ) {
+        ) || opts.dry_run
+        {
             continue;
         }
         if let Some(key) = relative_file_key(source_dir, src) {
@@ -452,7 +445,7 @@ fn copy_to_destination(op: &PlaceOp<'_>) -> std::io::Result<()> {
 }
 
 fn place_file(op: &PlaceOp<'_>, opts: &InstallOptions) -> bool {
-    if !opts.overwrite && !opts.dry_run && (op.dest.exists() || op.dest.is_symlink()) {
+    if !opts.overwrite && (op.dest.exists() || op.dest.is_symlink()) {
         return false;
     }
 
@@ -499,13 +492,18 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+struct MissingCopy<'a> {
+    source_root: &'a Path,
+    dry_run: bool,
+}
+
 fn copy_missing_dir(
     source_dir: &Path,
     target_dir: &Path,
-    source_root: &Path,
+    copy: &MissingCopy<'_>,
 ) -> std::io::Result<DeployResult> {
     require_real_dir(source_dir)?;
-    ensure_real_dir(target_dir)?;
+    ensure_real_dir(target_dir, copy.dry_run)?;
     let mut installed = HashMap::new();
     for entry in std::fs::read_dir(source_dir)? {
         let entry = entry?;
@@ -516,7 +514,7 @@ fn copy_missing_dir(
         let source_path = entry.path();
         let target_path = target_dir.join(entry.file_name());
         if file_type.is_dir() {
-            installed.extend(copy_missing_dir(&source_path, &target_path, source_root)?);
+            installed.extend(copy_missing_dir(&source_path, &target_path, copy)?);
             continue;
         }
         match std::fs::symlink_metadata(&target_path) {
@@ -527,16 +525,21 @@ fn copy_missing_dir(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        copy_file_create_new(&source_path, &target_path)?;
-        progress!(
+        let label = format!(
             "  {} -> {}",
             entry.file_name().to_string_lossy(),
             target_path.display()
         );
+        if copy.dry_run {
+            progress!("{label} [copy, dry-run]");
+            continue;
+        }
+        copy_file_create_new(&source_path, &target_path)?;
+        progress!("{label}");
         if entry.file_name() == ".meta" {
             continue;
         }
-        if let Some(key) = relative_file_key(source_root, &source_path) {
+        if let Some(key) = relative_file_key(copy.source_root, &source_path) {
             installed.insert(key, target_path);
         }
     }
@@ -551,10 +554,11 @@ fn require_real_dir(path: &Path) -> std::io::Result<()> {
     Err(symlink_error(path))
 }
 
-fn ensure_real_dir(path: &Path) -> std::io::Result<()> {
+fn ensure_real_dir(path: &Path, dry_run: bool) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(()),
         Ok(_) => Err(symlink_error(path)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && dry_run => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(path),
         Err(error) => Err(error),
     }
@@ -1391,6 +1395,26 @@ mod tests {
         });
         assert!(result.is_empty());
         assert!(!dir.path().join(".claude/agents/backend.md").exists());
+    }
+
+    #[test]
+    fn place_file_dry_run_skips_existing_dest() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("new.md");
+        let dest = dir.path().join("deployed.md");
+        std::fs::write(&source, "# New").unwrap();
+        std::fs::write(&dest, "# Old").unwrap();
+        let op = PlaceOp {
+            source: &source,
+            dest: &dest,
+            is_dir: false,
+        };
+        let placed = |dry_run, overwrite| place_file(&op, &InstallOptions { dry_run, overwrite });
+
+        assert!(!placed(false, false));
+        assert!(!placed(true, false));
+        assert!(placed(true, true));
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "# Old");
     }
 
     #[test]
