@@ -6,6 +6,10 @@ All notable changes to skillfile are documented here.
 
 ## Unreleased
 
+### Fixed
+
+- **`install --dry-run` lists only what `install` would copy** - files that are already deployed are no longer announced as copies, and an existing skill directory lists only the files it is missing by @7GMA
+
 ## v1.10.0 - 27-11-2026
 
 ### Added
