@@ -2209,6 +2209,32 @@ fn install_dry_run_with_lock_does_not_create_cache() {
     assert!(!dir.path().join(".skillfile/cache").exists());
 }
 
+/// Deleting a Skillfile line and reinstalling must leave a state `validate` accepts.
+#[test]
+fn install_prunes_lock_entry_of_deleted_line() {
+    let dir = tempfile::tempdir().unwrap();
+    write_local_manifest(dir.path());
+    std::fs::write(
+        dir.path().join("Skillfile.lock"),
+        r#"{
+  "github/skill/deleted": {
+    "sha": "aabbccdd1122334455667788aabbccdd11223344",
+    "raw_url": "https://example.com/deleted.md"
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    sf(dir.path())
+        .arg("validate")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("orphaned lock entry"));
+    sf(dir.path()).arg("install").assert().success();
+    sf(dir.path()).arg("validate").assert().success();
+}
+
 // ---------------------------------------------------------------------------
 // GitLab integration
 // ---------------------------------------------------------------------------

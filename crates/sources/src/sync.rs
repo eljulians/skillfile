@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use skillfile_core::error::SkillfileError;
 use skillfile_core::lock::{lock_key, read_lock, write_lock};
-use skillfile_core::models::{short_sha, Entry, LockEntry, SourceFields};
-use skillfile_core::parser::{parse_manifest, MANIFEST_NAME};
+use skillfile_core::models::{short_sha, EntityType, Entry, LockEntry, SourceFields};
+use skillfile_core::parser::{parse_manifest, ParseResult, MANIFEST_NAME};
 use skillfile_core::progress;
 
 use crate::http::{HttpClient, UreqClient};
@@ -1284,17 +1284,75 @@ pub struct SyncCmdOpts<'a> {
     pub print_warnings: bool,
 }
 
+/// Cache directory for a lock key, or `None` if the key could point outside the cache
+/// by its name or through a symlinked parent directory.
+fn vendor_dir_for_lock_key(key: &str, repo_root: &Path) -> Option<PathBuf> {
+    let (_, rest) = key.split_once('/')?;
+    let (entity_type, name) = rest.split_once('/')?;
+    let entity_type = EntityType::parse(entity_type)?;
+    let mut components = Path::new(name).components();
+    let is_single_name = matches!(components.next(), Some(Component::Normal(part)) if part == name)
+        && components.next().is_none();
+    let cache_dir = repo_root.join(VENDOR_DIR);
+    let type_dir = cache_dir.join(entity_type.dir_name());
+    let has_symlinked_parent = type_dir.is_symlink()
+        || cache_dir.is_symlink()
+        || cache_dir.parent().is_some_and(Path::is_symlink);
+    (is_single_name && !has_symlinked_parent).then(|| type_dir.join(name))
+}
+
+/// Drop lock entries, and their cache directories, that no manifest entry uses.
+fn prune_orphaned_locks(entries: &[Entry], repo_root: &Path) -> Result<(), SkillfileError> {
+    let mut locked = read_lock(repo_root)?;
+    let manifest_keys: HashSet<String> = entries.iter().map(lock_key).collect();
+    let orphaned: Vec<String> = locked
+        .keys()
+        .filter(|key| !manifest_keys.contains(*key))
+        .cloned()
+        .collect();
+    if orphaned.is_empty() {
+        return Ok(());
+    }
+
+    locked.retain(|key, _| manifest_keys.contains(key));
+    write_lock(repo_root, &locked)?;
+
+    // A remaining entry can share an orphan's cache directory: when only its source
+    // type changed, or only the case of its name on a case-insensitive filesystem.
+    let cache_id = |vdir: &Path| vdir.to_string_lossy().to_lowercase();
+    let used_dirs: HashSet<String> = entries
+        .iter()
+        .map(|entry| cache_id(&vendor_dir_for(entry, repo_root)))
+        .collect();
+    for key in orphaned {
+        progress!("  pruned {key} (not in {MANIFEST_NAME})");
+        match vendor_dir_for_lock_key(&key, repo_root) {
+            Some(vdir) if !used_dirs.contains(&cache_id(&vdir)) => remove_cache_path(&vdir)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Run the `sync` command.
 pub fn cmd_sync(opts: &SyncCmdOpts<'_>) -> Result<(), SkillfileError> {
-    let repo_root = opts.repo_root;
-    let dry_run = opts.dry_run;
-    let entry_filter = opts.entry_filter;
-    let update = opts.update;
-    let manifest_path = repo_root.join(MANIFEST_NAME);
+    let result = load_sync_manifest(opts)?;
+    sync_manifest_entries(opts, &result.manifest.entries)?;
+
+    // A line that failed to parse is missing from the entries but still in the
+    // Skillfile, so its lock entry must survive until the line is fixed.
+    if opts.entry_filter.is_none() && !opts.dry_run && result.warnings.is_empty() {
+        prune_orphaned_locks(&result.manifest.entries, opts.repo_root)?;
+    }
+    Ok(())
+}
+
+fn load_sync_manifest(opts: &SyncCmdOpts<'_>) -> Result<ParseResult, SkillfileError> {
+    let manifest_path = opts.repo_root.join(MANIFEST_NAME);
     if !manifest_path.exists() {
         return Err(SkillfileError::Manifest(format!(
             "{MANIFEST_NAME} not found in {}. Create one and run `skillfile init`.",
-            repo_root.display()
+            opts.repo_root.display()
         )));
     }
 
@@ -1304,8 +1362,18 @@ pub fn cmd_sync(opts: &SyncCmdOpts<'_>) -> Result<(), SkillfileError> {
             eprintln!("{w}");
         }
     }
+    Ok(result)
+}
 
-    let mut entries: Vec<&Entry> = result.manifest.entries.iter().collect();
+fn sync_manifest_entries(
+    opts: &SyncCmdOpts<'_>,
+    manifest_entries: &[Entry],
+) -> Result<(), SkillfileError> {
+    let repo_root = opts.repo_root;
+    let dry_run = opts.dry_run;
+    let entry_filter = opts.entry_filter;
+    let update = opts.update;
+    let mut entries: Vec<&Entry> = manifest_entries.iter().collect();
 
     if let Some(name) = entry_filter {
         entries.retain(|e| e.name == name);
@@ -2805,6 +2873,159 @@ mod tests {
 
         // No Skillfile.lock must have been written
         assert!(!dir.path().join("Skillfile.lock").exists());
+    }
+
+    // -----------------------------------------------------------------------
+    // cmd_sync -- orphaned lock entries
+    // -----------------------------------------------------------------------
+
+    fn write_orphan_fixture(dir: &Path, manifest: &str, lock_keys: &[&str]) {
+        std::fs::create_dir_all(dir.join("skills")).unwrap();
+        std::fs::write(dir.join("skills/kept.md"), "# kept").unwrap();
+        std::fs::write(dir.join("Skillfile"), manifest).unwrap();
+        let lock: serde_json::Map<String, serde_json::Value> = lock_keys
+            .iter()
+            .map(|key| {
+                let value = serde_json::json!({"sha": "abc123", "raw_url": "https://example.com"});
+                ((*key).to_string(), value)
+            })
+            .collect();
+        std::fs::write(
+            dir.join("Skillfile.lock"),
+            serde_json::to_string_pretty(&lock).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn write_cached_skill(dir: &Path, name: &str) -> std::path::PathBuf {
+        let vdir = dir.join(VENDOR_DIR).join("skills").join(name);
+        std::fs::create_dir_all(&vdir).unwrap();
+        std::fs::write(vdir.join("SKILL.md"), "# cached").unwrap();
+        vdir
+    }
+
+    fn sync_and_read_lock_keys(
+        dir: &Path,
+        entry_filter: Option<&str>,
+        dry_run: bool,
+    ) -> Vec<String> {
+        super::cmd_sync(&super::SyncCmdOpts {
+            repo_root: dir,
+            dry_run,
+            entry_filter,
+            update: false,
+            print_warnings: true,
+        })
+        .unwrap();
+        let text = std::fs::read_to_string(dir.join("Skillfile.lock")).unwrap();
+        let lock: BTreeMap<String, serde_json::Value> = serde_json::from_str(&text).unwrap();
+        lock.into_keys().collect()
+    }
+
+    fn assert_lock_pruned(dir: &Path) {
+        assert_eq!(
+            sync_and_read_lock_keys(dir, None, false),
+            Vec::<String>::new()
+        );
+    }
+
+    const KEPT_LINE: &str = "local  skill  kept  skills/kept.md\n";
+
+    #[test]
+    fn cmd_sync_prunes_orphaned_lock_entry_and_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        write_orphan_fixture(dir.path(), KEPT_LINE, &["github/skill/gone"]);
+        let gone = write_cached_skill(dir.path(), "gone");
+        let unlocked = write_cached_skill(dir.path(), "unlocked");
+
+        assert_lock_pruned(dir.path());
+        assert!(!gone.exists());
+        assert!(unlocked.exists());
+    }
+
+    #[test]
+    fn cmd_sync_prunes_when_last_entry_was_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        write_orphan_fixture(
+            dir.path(),
+            "install  claude-code  local\n",
+            &["github/skill/gone"],
+        );
+        let gone = write_cached_skill(dir.path(), "gone");
+
+        assert_lock_pruned(dir.path());
+        assert!(!gone.exists());
+    }
+
+    #[test]
+    fn cmd_sync_keeps_orphans_with_filter_dry_run_or_unparsed_line() {
+        let unparsed = format!("{KEPT_LINE}github  skill  gone\n");
+        for (manifest, filter, dry_run) in [
+            (KEPT_LINE, Some("kept"), false),
+            (KEPT_LINE, None, true),
+            (unparsed.as_str(), None, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_orphan_fixture(dir.path(), manifest, &["github/skill/gone"]);
+            let gone = write_cached_skill(dir.path(), "gone");
+
+            let keys = sync_and_read_lock_keys(dir.path(), filter, dry_run);
+            assert_eq!(
+                keys,
+                ["github/skill/gone"],
+                "{manifest} {filter:?} {dry_run}"
+            );
+            assert!(gone.exists());
+        }
+    }
+
+    #[test]
+    fn cmd_sync_prune_keeps_cache_shared_with_a_current_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = ["github/skill/kept", "gitlab/skill/Kept"];
+        write_orphan_fixture(dir.path(), KEPT_LINE, &keys);
+        let kept = write_cached_skill(dir.path(), "kept");
+
+        assert_lock_pruned(dir.path());
+        assert!(kept.exists());
+    }
+
+    #[test]
+    fn cmd_sync_prune_never_removes_paths_outside_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = [
+            "github/skill/",
+            "github/skill/.",
+            "github/skill/..",
+            "github/skill/../../../skills",
+            "github/skill/kept/../other",
+            "github/rule/other",
+            "malformed",
+        ];
+        write_orphan_fixture(dir.path(), KEPT_LINE, &keys);
+        let other = write_cached_skill(dir.path(), "other");
+
+        assert_lock_pruned(dir.path());
+        assert!(other.exists());
+        assert!(dir.path().join("skills/kept.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cmd_sync_prune_does_not_follow_symlinked_cache_parents() {
+        for link in [".skillfile", VENDOR_DIR, ".skillfile/cache/skills"] {
+            let dir = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            write_orphan_fixture(dir.path(), KEPT_LINE, &["github/skill/gone"]);
+            let link_path = dir.path().join(link);
+            std::fs::create_dir_all(link_path.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &link_path).unwrap();
+            let target = dir.path().join(VENDOR_DIR).join("skills").join("gone");
+            std::fs::create_dir_all(&target).unwrap();
+
+            assert_lock_pruned(dir.path());
+            assert!(target.exists(), "removed through {link}");
+        }
     }
 
     // -----------------------------------------------------------------------

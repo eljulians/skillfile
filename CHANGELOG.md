@@ -6,6 +6,10 @@ All notable changes to skillfile are documented here.
 
 ## Unreleased
 
+### Fixed
+
+- **Deleting a Skillfile line no longer leaves an orphaned lock entry** - `skillfile install` and `skillfile sync` now remove lock entries that are no longer in the Skillfile, along with cache directories no other entry uses, so `skillfile validate` passes again without editing `Skillfile.lock` by hand. Nothing is removed while the Skillfile has lines that cannot be parsed by @ychampion
+
 ## v1.10.0 - 27-11-2026
 
 ### Added
