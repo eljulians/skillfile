@@ -219,6 +219,8 @@ Lock keys follow the pattern: `<source-type>/<entity-type>/<name>`
 
 The lock file is the primary reproducibility and security primitive. When present, `install` fetches content at the exact locked SHA rather than re-resolving the ref. This prevents supply chain drift.
 
+A full `install` or `sync` removes lock entries that no longer have a line in the Skillfile, along with cache directories that no other entry uses. Nothing is removed in a dry run, when syncing a single entry, or while the Skillfile has parse warnings.
+
 ## Patch Directory
 
 ### Location
