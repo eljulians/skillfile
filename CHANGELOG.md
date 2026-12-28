@@ -6,6 +6,10 @@ All notable changes to skillfile are documented here.
 
 ## Unreleased
 
+### Fixed
+
+- **Rate-limit and permission hints match the host that answered** - an HTTP 403 from GitLab now points to `GITLAB_TOKEN` or `glab auth login` instead of `GITHUB_TOKEN`, a 403 from any other host no longer carries GitHub advice, and a 429 is reported as a rate limit in both JSON and file downloads by @zerafachris
+
 ## v1.10.0 - 27-11-2026
 
 ### Added

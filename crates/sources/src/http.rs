@@ -325,6 +325,22 @@ fn transport_error(error: &ureq::Error, action: &str, url: &str) -> SkillfileErr
     }
 }
 
+/// Message for a 403 or 429 response. The advice names the token the forge that
+/// answered actually reads; a host that is neither GitHub nor the configured
+/// GitLab gets no authentication advice, only a "try again later" for 429.
+fn rate_limit_error(url: &str, code: u16, gitlab_host: &str) -> SkillfileError {
+    let advice = if is_github_url(url) {
+        " — you may be rate-limited. Set GITHUB_TOKEN or run `gh auth login` to authenticate."
+    } else if is_gitlab_url(url, gitlab_host) {
+        " — you may be rate-limited. Set GITLAB_TOKEN or run `glab auth login` to authenticate."
+    } else if code == 429 {
+        " — you may be rate-limited. Try again later."
+    } else {
+        ""
+    };
+    SkillfileError::Network(format!("HTTP {code} fetching {url}{advice}"))
+}
+
 /// Transport timeouts applied to every request.
 ///
 /// ureq leaves all of them unset, so a peer that accepts the socket and never
@@ -415,6 +431,10 @@ impl UreqClient {
                         "HTTP 404: {url} not found — check that the path exists in the upstream repo"
                     )),
                 },
+                ureq::Error::StatusCode(code @ (403 | 429)) => HttpAttemptError::Status {
+                    code: *code,
+                    error: rate_limit_error(url, *code, &gitlab_host()),
+                },
                 ureq::Error::StatusCode(code) => HttpAttemptError::Status {
                     code: *code,
                     error: SkillfileError::Network(format!("HTTP {code} fetching {url}")),
@@ -448,12 +468,9 @@ impl UreqClient {
             Err(ureq::Error::StatusCode(code)) if code == 404 || code == 422 => {
                 Ok(JsonAttempt::Missing { code })
             }
-            Err(ureq::Error::StatusCode(403)) => Err(HttpAttemptError::Status {
-                code: 403,
-                error: SkillfileError::Network(format!(
-                    "HTTP 403 fetching {url} — you may be rate-limited. \
-                     Set GITHUB_TOKEN or run `gh auth login` to authenticate."
-                )),
+            Err(ureq::Error::StatusCode(code @ (403 | 429))) => Err(HttpAttemptError::Status {
+                code,
+                error: rate_limit_error(url, code, &gitlab_host()),
             }),
             Err(ureq::Error::StatusCode(code)) => Err(HttpAttemptError::Status {
                 code,
@@ -564,7 +581,8 @@ fn json_attempt_into_option(result: JsonAttempt) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::TcpListener;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -992,5 +1010,126 @@ mod tests {
             error.to_string().contains("timed out"),
             "the error should name the timeout, got: {error}"
         );
+    }
+
+    /// Reads one request's headers so the client sees a well-formed exchange.
+    fn read_request_head(stream: &mut TcpStream) {
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 512];
+        while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => seen.extend_from_slice(&buf[..n]),
+            }
+        }
+    }
+
+    /// Serves one request on loopback with an empty response of the given status.
+    fn serve_status_once(status: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let url = format!(
+            "http://{}/api",
+            listener.local_addr().expect("listener address")
+        );
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept one request");
+            read_request_head(&mut stream);
+            let response =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(response.as_bytes());
+        });
+        url
+    }
+
+    #[test]
+    fn get_json_403_from_a_non_forge_host_does_not_advise_github_token() {
+        let url = serve_status_once("403 Forbidden");
+        let error = UreqClient::new()
+            .get_json(&url)
+            .expect_err("a 403 is an error")
+            .to_string();
+        assert!(error.contains("HTTP 403 fetching"), "{error}");
+        assert!(!error.contains("GITHUB_TOKEN"), "{error}");
+    }
+
+    #[test]
+    fn get_json_429_is_reported_as_a_rate_limit() {
+        let url = serve_status_once("429 Too Many Requests");
+        let error = UreqClient::new()
+            .get_json(&url)
+            .expect_err("a 429 is an error")
+            .to_string();
+        assert!(error.contains("HTTP 429 fetching"), "{error}");
+        assert!(error.contains("rate-limited"), "{error}");
+    }
+
+    #[test]
+    fn get_bytes_429_is_reported_as_a_rate_limit() {
+        let url = serve_status_once("429 Too Many Requests");
+        let error = UreqClient::new()
+            .get_bytes(&url)
+            .expect_err("a 429 is an error")
+            .to_string();
+        assert!(error.contains("HTTP 429 fetching"), "{error}");
+        assert!(error.contains("rate-limited"), "{error}");
+    }
+
+    #[test]
+    fn get_bytes_403_from_a_non_forge_host_keeps_its_status() {
+        let url = serve_status_once("403 Forbidden");
+        let error = UreqClient::new()
+            .get_bytes(&url)
+            .expect_err("a 403 is an error")
+            .to_string();
+        assert!(error.contains("HTTP 403 fetching"), "{error}");
+        assert!(!error.contains("GITHUB_TOKEN"), "{error}");
+    }
+
+    // -- rate_limit_error: advice matches the forge that answered ---------------
+
+    const GITHUB_ADVICE: &str =
+        "you may be rate-limited. Set GITHUB_TOKEN or run `gh auth login` to authenticate.";
+
+    #[test]
+    fn rate_limit_error_keeps_the_github_advice_for_403_and_429() {
+        let url = "https://api.github.com/repos/o/r";
+        for code in [403, 429] {
+            assert_eq!(
+                rate_limit_error(url, code, "gitlab.com").to_string(),
+                format!("HTTP {code} fetching {url} — {GITHUB_ADVICE}"),
+            );
+        }
+    }
+
+    fn assert_gitlab_advice(url: &str, code: u16, host: &str) {
+        let message = rate_limit_error(url, code, host).to_string();
+        assert!(
+            message.contains(&format!("HTTP {code} fetching {url}")),
+            "{message}"
+        );
+        assert!(message.contains("GITLAB_TOKEN"), "{message}");
+        assert!(message.contains("`glab auth login`"), "{message}");
+        assert!(!message.contains("GITHUB_TOKEN"), "{message}");
+    }
+
+    #[test]
+    fn rate_limit_error_advises_the_gitlab_token_for_gitlab_hosts() {
+        let hosted = "https://gitlab.com/api/v4/projects/1/repository/tree";
+        let self_hosted = "https://git.example.org/api/v4/projects/1";
+        for code in [403, 429] {
+            assert_gitlab_advice(hosted, code, "gitlab.com");
+            assert_gitlab_advice(self_hosted, code, "git.example.org");
+        }
+    }
+
+    #[test]
+    fn rate_limit_error_gives_other_hosts_no_token_advice() {
+        let url = "https://skills.sh/api/search?q=x";
+        let forbidden = rate_limit_error(url, 403, "gitlab.com").to_string();
+        assert_eq!(forbidden, format!("HTTP 403 fetching {url}"));
+
+        let limited = rate_limit_error(url, 429, "gitlab.com").to_string();
+        assert!(limited.contains("rate-limited"), "{limited}");
+        assert!(!limited.contains("TOKEN"), "{limited}");
     }
 }
