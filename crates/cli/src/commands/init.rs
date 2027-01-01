@@ -456,6 +456,12 @@ fn persist_targets(
     Ok(())
 }
 
+fn personal_config_warning(destination: &str, has_manifest_targets: bool) -> Option<&'static str> {
+    (destination == "personal" && has_manifest_targets).then_some(
+        "This Skillfile defines install targets; personal config will be ignored for this repo.",
+    )
+}
+
 fn print_init_outro(entry_count: usize) -> Result<(), SkillfileError> {
     let outro = if entry_count == 0 {
         "You're all set! Next up:".to_string()
@@ -547,6 +553,9 @@ pub fn cmd_init(repo_root: &Path) -> Result<(), SkillfileError> {
 
     let destination = select_destination()?;
     persist_targets(&manifest_path, destination, &new_targets)?;
+    if let Some(warning) = personal_config_warning(destination, !existing.is_empty()) {
+        cliclack::log::warning(warning)?;
+    }
     setup_forge_tokens()?;
     update_gitignore(repo_root)?;
     print_init_outro(result.manifest.entries.len())?;
@@ -561,6 +570,16 @@ pub fn cmd_init(repo_root: &Path) -> Result<(), SkillfileError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warns_only_when_skillfile_overrides_saved_personal_targets() {
+        assert_eq!(
+            personal_config_warning("personal", true),
+            Some("This Skillfile defines install targets; personal config will be ignored for this repo.")
+        );
+        assert_eq!(personal_config_warning("personal", false), None);
+        assert_eq!(personal_config_warning("skillfile", true), None);
+    }
 
     #[test]
     fn init_guard_distinguishes_ci_from_missing_terminal() {

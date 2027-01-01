@@ -28,7 +28,7 @@ Manage them like dependencies:
 - Preserve local improvements as patches when upstream content changes
 - Fetch skills and agents from GitHub, GitLab, local files, or URLs
 
-Share skills and agents without sharing install targets. Each machine can keep its platform choices in user config; `skillfile init` can set them. Add `install` lines when the project should use the same targets.
+Share skills and agents without sharing install targets. Each machine can keep its platform choices in user config; `skillfile init` can set them. Add `install` lines when the project should use the same targets. If the Skillfile already defines install targets, `skillfile init` saves your personal choices and warns that this repo will ignore them.
 
 ### For individuals
 
